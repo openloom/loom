@@ -1,0 +1,42 @@
+version = 1
+
+[constitution]
+title = "Loom Product Constitution"
+intro = "Durable architectural principles governing Loom's artifact identity, local storage, materialization safety, and retention boundaries."
+core_budget = 7
+render_markdown = false
+
+[[axiom]]
+id = "logical-identity-over-physical-layout"
+scope = "project"
+status = "active"
+statement = "Artifact identity depends only on canonical paths, portable metadata, and whole-file digests—never chunking parameters, timestamps, or local storage layout."
+rationale = "Decoupling logical identity from physical chunking lets Loom adopt file-type-specific chunkers, packfiles, or new storage layouts without invalidating pinned references or lockfiles."
+
+[[axiom]]
+id = "independence-over-aliasing"
+scope = "project"
+status = "active"
+statement = "Every default materialized output is an ordinary, safely mutable, independent file tree; Loom never exposes authoritative store objects via mutable aliases or hardlinks."
+rationale = "Hardlinks share inodes, permissions, and xattrs across projects and can be chmod'd writable by the same user. Independent CoW clones or copies guarantee store integrity and eliminate detach commands."
+
+[[axiom]]
+id = "explicit-durability-boundaries"
+scope = "project"
+status = "active"
+statement = "Reconstructible recipe caches are budget-evictable; locally ingested or synced snapshots are durable user state that quotas never silently evict."
+rationale = "A pinned remote archive can be deterministically rebuilt from its lockfile, whereas a local directory snapshot may exist nowhere else. Conflating cache eviction with local durability causes data loss."
+
+[[axiom]]
+id = "optional-acceleration"
+scope = "project"
+status = "active"
+statement = "Canonical storage is content-defined chunks; whole-file CoW acceleration is optional, bounded, and never required to materialize an artifact."
+rationale = "Requiring a separate assembled hot cache causes 2x–3x disk amplification on unique large files and distorts LRU accounting. Single-chunk files clone directly, and multi-chunk files stream directly on cold miss."
+
+[[axiom]]
+id = "portability-and-reality-first"
+scope = "project"
+status = "active"
+statement = "The baseline works daemonless and rootless across Linux, macOS, and Windows by materializing real files rather than requiring FUSE, kernel extensions, or privileged daemons."
+rationale = "Real files guarantee 100% compatibility with compilers, IDEs, and build tools everywhere while preserving the same logical wire format for future remote registries and optional userspace VFS."
