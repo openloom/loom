@@ -26,7 +26,7 @@ contracts before writing Phase 1 implementation code:
 - **Declarative acquisition & auto-collection:** advance
   **RFC 0004 (`proposal → accepted`):** [0004-declarative-recipes-and-retention.md](0004-declarative-recipes-and-retention.md)
   once RFC 0001 and RFC 0002 are accepted so `loom.toml` / `loom.lock`,
-  HTTPS/TAR/ZIP adapters, and two-tier retention GC build on settled storage
+  HTTPS/TAR/ZIP adapters, and three-tier retention GC build on settled storage
   and identity contracts.
 
 ## Architecture Map
@@ -48,4 +48,4 @@ contracts before writing Phase 1 implementation code:
 ### Acquisition & Lifecycle
 - **[RFC 0004: Declarative Recipes, Archive Adapters, and Retention GC](0004-declarative-recipes-and-retention.md)**
   (`stage: proposal`) — `loom.toml` / `loom.lock`, decoupled HTTPS/raw/TAR/ZIP
-  adapters, and two-tier durability / LRU auto-collection GC.
+  adapters, and three-tier durability / cost-aware auto-collection GC.

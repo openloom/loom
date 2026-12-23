@@ -1,6 +1,7 @@
 ---
 stage: proposal
 axioms:
+  - ax:logical-identity-over-physical-layout
   - ax:independence-over-aliasing
   - ax:explicit-durability-boundaries
   - ax:portability-and-reality-first
@@ -13,17 +14,19 @@ requires:
 
 ## Summary
 
-This RFC specifies the CLI contract, fail-closed preconditions, quiescence
-detection protocol, commit-before-touch durability boundary, same-volume
-sibling staging, journaled swap protocol, identity-based crash recovery state
-machine (`loom recover` and automatic startup checks), honest telemetry, and
-failure-injection verification matrix for `loom sync <dir> [--name <tag>]`
-across Linux, macOS, and Windows. Building on the canonical Merkle identity of
-RFC 0001 and the local chunk store and catalog of RFC 0002, `loom sync` offers
-one hard guarantee: **a verified, crash-recoverable round trip of `<dir>`
-through `~/.loom/store/v1/` into ordinary, mutable, independent files**. Saved
-disk space via copy-on-write (CoW) cloning or deduplication is an observed
-outcome, never an unconditional promise.
+This RFC specifies the CLI contract, fail-closed preconditions and tentative
+three-class host metadata boundary, quiescence detection protocol,
+commit-before-touch durability boundary, pre-flight free-space check and
+same-volume sibling staging, journaled swap protocol, identity-based crash
+recovery state machine (`loom recover` and automatic startup checks), honest
+telemetry, and failure-injection verification matrix for `loom sync <dir>
+[--name <tag>] [--allow-lossy-metadata]` across Linux, macOS, and Windows.
+Building on the canonical Merkle identity of RFC 0001, the local chunk store
+and catalog of RFC 0002, and the three-tier durability model of RFC 0004,
+`loom sync` offers one hard guarantee: **a verified, crash-recoverable round
+trip of `<dir>` through `~/.loom/store/v1/` into ordinary, mutable, independent
+files**. Saved disk space via copy-on-write (CoW) cloning or deduplication is
+an observed outcome, never an unconditional promise.
 
 ## Motivation
 
@@ -56,10 +59,14 @@ at least six well-known ways:
    `~/.loom/store/v1/tmp/` when `<dir>` lives on another mount, external APFS
    volume, or Windows Dev Drive makes atomic rename impossible and tempts
    implementations into non-atomic cross-device copies directly over `<dir>`.
-4. **Silent metadata loss:** Swallowing hardlinks (`nlink > 1`), nested mounts,
-   FIFOs or sockets, ACLs, extended attributes, Windows Alternate Data Streams
-   (ADS), or reparse points silently corrupts directories that merely looked
-   like ordinary file trees.
+4. **Silent metadata loss:** Because Loom's canonical `Tree` identity
+   intentionally records only portable paths, executable bits, and content
+   digests (`ax:logical-identity-over-physical-layout`), naively replacing
+   `<dir>` can silently swallow hardlinks (`nlink > 1`), nested mounts, FIFOs
+   or sockets, reparse points, security-policy metadata (ACLs, macOS
+   quarantine, Windows `Zone.Identifier`, Linux capabilities/SELinux labels),
+   or application/desktop-shell xattrs and Alternate Data Streams (ADS)—turning
+   an ordinary-looking sync into silent data or trust-boundary corruption.
 5. **Windows file-handle contention:** An open handle inside `<dir>`—from an
    open shell `cd`'d into `<dir>`, an editor, Explorer, or real-time antivirus
    scanning—causes `MoveFileExW` to fail with `ERROR_SHARING_VIOLATION` or
@@ -82,11 +89,16 @@ only directly observed operations.
 `loom sync` splits its behavior into a **guarantee** and an **observed
 outcome**:
 
-- **Guaranteed:** Every completed `loom sync <dir>` commits a durable,
-  verified snapshot in `~/.loom/store/v1/` before `<dir>` is touched, replaces
-  `<dir>` with an ordinary, mutable, independent file tree verified against the
-  committed `root_tree_digest`, and recovers cleanly from any process crash at
-  any syscall or database boundary.
+- **Guaranteed:** Every `loom sync <dir>` commits a crash-recoverable, verified
+  snapshot plus checksummed `.meta` export in `~/.loom/store/v1/` *before*
+  `<dir>` is touched, replaces `<dir>` with an ordinary, mutable, independent
+  file tree verified against the committed `root_tree_digest`, and recovers
+  cleanly from any process crash at any syscall or database boundary. Under
+  Loom's three-tier durability model (`ax:explicit-durability-boundaries`),
+  passing `--name <tag>` creates a **Tier 1 named pin** (never auto-evicted
+  until `loom unpin`), whereas an unnamed `loom sync <dir>` transitions to a
+  **Tier 3 budget-evictable snapshot** once the swap finalizes cleanly (while
+  printing a one-line hint showing how to `loom pin` it permanently).
 - **Observed outcome (never promised unconditionally):** Lower physical disk
   consumption through chunk deduplication across versions in the store and OS
   CoW cloning (`reflink`) for single-chunk files on filesystems that support it
@@ -114,34 +126,46 @@ through the end of Phase 3:
    a local, non-root real directory outside `~/.loom/store` with a writable
    parent. Walking `./artifacts` without following symlinks, Loom rejects
    nested mounts, hardlinked regular files (`nlink > 1`), special files,
-   unsupported ACLs/xattrs/ADS/reparse points, and unrepresentable permissions.
-   For each regular file, Loom captures its pre-read OS identity and stat
-   metadata, streams its bytes through FastCDC v2020 and BLAKE3 (never `mmap`),
-   and re-checks its identity immediately after EOF to catch mid-read writes.
+   non-symlink reparse points, and unrepresentable permissions. Applying the
+   tentative three-class host metadata boundary grounded in
+   `ax:logical-identity-over-physical-layout`, Loom automatically ignores
+   Class 1 kernel-synthesized ambient bookkeeping (`mtime`, `uid`/`gid`, inode
+   numbers, macOS `com.apple.provenance` / `com.apple.macl`) while failing
+   closed on Class 2 security-policy metadata (e.g., `com.apple.quarantine`,
+   `Zone.Identifier`, ACLs) and Class 3 application/desktop-shell metadata
+   (e.g., `user.*`, `com.apple.ResourceFork`, `com.apple.FinderInfo`) unless
+   the user explicitly opts in via `--allow-lossy-metadata`. For each regular
+   file, Loom captures its pre-read OS identity and stat metadata, streams its
+   bytes through FastCDC v2020 and BLAKE3 (never `mmap`), and re-checks its
+   identity immediately after EOF to catch mid-read writes.
 
 2. **Commit before touch:**
    Loom writes new chunks atomically into `~/.loom/store/v1/chunks/` and
    commits the canonical `ChunkMap` and bottom-up `Tree` objects (RFC 0001)
-   along with a new durable snapshot record (`snap_01J...`) into
-   `catalog.sqlite` (`WAL`, `synchronous=FULL`). Before moving on, Loom writes
-   and fsyncs the independent checksummed export
+   along with a new snapshot record (`snap_01J...`) into `catalog.sqlite`
+   (`WAL`, `synchronous=FULL`, plus `PRAGMA fullfsync = ON` on macOS). Before
+   moving on, Loom writes and durably syncs the independent checksummed export
    `~/.loom/store/v1/snapshots/snap_01J....meta` (RFC 0002) and reserves the
    unique tag `v1` in a `reserved` state tied to this operation's UUID. Even if
    the machine loses power at this exact instant, the snapshot is durably saved
    and `./artifacts` has not been modified by a single byte.
 
-3. **Same-volume sibling staging and verification:**
-   Loom creates an empty sibling directory `./.loom-stage-<op-uuid>` in
-   `./artifacts`'s parent directory—guaranteeing the same filesystem/volume and
-   eliminating `EXDEV`. Loom immediately records the operation's identities
-   (parent, original `./artifacts`, and `./.loom-stage-<op-uuid>`) in a
-   checksummed recovery journal `~/.loom/store/v1/journal/<op-uuid>.json`. It
-   then materializes the committed `root_tree_digest` into
-   `./.loom-stage-<op-uuid>`: single-chunk files attempt CoW cloning via
-   `BlobStore::try_clone_into` (falling back to verified copies), while the 4
-   multi-chunk shared libraries stream-assemble directly from chunks. Loom
-   verifies every staged file against the committed digests and fsyncs all
-   staged files and directories.
+3. **Pre-flight space check, same-volume sibling staging, and verification:**
+   Before allocating any staged files, Loom queries free space on
+   `./artifacts`'s parent volume (`statvfs` / `GetDiskFreeSpaceExW`) and fails
+   closed with a `miette` diagnostic if available space is below
+   `estimated_stage_bytes + 5%`. Once the space check passes, Loom creates an
+   empty sibling directory `./.loom-stage-<op-uuid>` in `./artifacts`'s parent
+   directory—guaranteeing the same filesystem/volume and eliminating `EXDEV`.
+   Loom immediately records the operation's identities (parent, original
+   `./artifacts`, and `./.loom-stage-<op-uuid>`) in a checksummed recovery
+   journal `~/.loom/store/v1/journal/<op-uuid>.json`. It then materializes the
+   committed `root_tree_digest` into `./.loom-stage-<op-uuid>`: single-chunk
+   files attempt CoW cloning via `BlobStore::try_clone_into` (falling back to
+   verified copies), while the 4 multi-chunk shared libraries stream-assemble
+   directly from chunks. Loom verifies every staged file against the committed
+   digests and syncs all staged files and directories, concluding with a
+   parent-directory durability barrier (`F_FULLFSYNC` on macOS).
 
 4. **Final quiescence rescan and journaled swap:**
    Immediately before touching `./artifacts`, Loom performs a full no-follow
@@ -161,15 +185,17 @@ through the end of Phase 3:
 
 5. **Finalize, verify backup, clean up, and report honest telemetry:**
    Once the verified stage directory is installed at `./artifacts`, Loom
-   promotes the reserved tag `v1` to `active` in `catalog.sqlite`, verifies
-   that the backup directory still matches the recorded original identity and
-   is unchanged, transitions the journal to backup cleanup, removes the backup
-   directory, syncs the parent directory, and deletes the journal file.
+   promotes the reserved tag `v1` to an active **Tier 1 named pin** in
+   `catalog.sqlite` (retaining `snapshots/snap_01J....meta` permanently on disk
+   until `loom unpin v1`), verifies that the backup directory still matches the
+   recorded original identity and is unchanged, transitions the journal to
+   backup cleanup, removes the backup directory, syncs the parent directory,
+   and deletes the journal file.
 
 Loom prints observed facts—never guessed physical disk savings:
 
 ```text
-Synced ./artifacts -> snapshot snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 (tag: v1)
+Synced ./artifacts -> snapshot snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 (Tier 1 pin: v1)
   tree:       b3:9a4f1c8e2d70...
   store:      48.2 MiB logical | 6.4 MiB new (19 chunks) | 41.8 MiB reused (94 chunks)
   reified:    330 cloned (11.6 MiB) | 0 copied (0 B) | 4 stream-assembled (36.6 MiB)
@@ -180,6 +206,23 @@ Synced ./artifacts -> snapshot snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 (tag: v1)
 On an ext4 or NTFS volume where CoW cloning is unavailable, the `reified:` line
 honestly shifts to `0 cloned (0 B) | 330 copied (11.6 MiB) | 4 stream-assembled
 (36.6 MiB)`.
+
+If the developer instead runs an **unnamed** `loom sync ./artifacts` (omitting
+`--name`), Phases 1–4 execute identically—including the pre-touch snapshot and
+`.meta` export so an interrupted sync can never lose data. Once Phase 5
+finalizes cleanly, however, the unnamed snapshot transitions to **Tier 3**
+(budget-evictable after remote-reconstructible recipe caches) and Loom prints a
+one-line promotion hint:
+
+```text
+Synced ./artifacts -> snapshot snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 (Tier 3 unnamed)
+  tree:       b3:9a4f1c8e2d70...
+  store:      48.2 MiB logical | 6.4 MiB new (19 chunks) | 41.8 MiB reused (94 chunks)
+  reified:    330 cloned (11.6 MiB) | 0 copied (0 B) | 4 stream-assembled (36.6 MiB)
+  cleanup:    complete
+  elapsed:    0.84s
+Hint: snapshot snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 is budget-evictable (Tier 3); run `loom pin snap_01J9K7P2M4Q8R1S3T5V7W9X0Y2 --name <tag>` to keep it permanently.
+```
 
 ### Walkthrough: When `SIGKILL` Hits Mid-Swap
 
@@ -209,100 +252,139 @@ doing anything else:
 3. Seeing that `./artifacts` is absent while `./.loom-backup-<op-uuid>` matches
    `source_identity`, Loom classifies the operation as **State 2 (Original
    Missing, Backup Intact)**:
-   - It renames `./.loom-backup-<op-uuid>` back to `./artifacts` and fsyncs the
+   - It renames `./.loom-backup-<op-uuid>` back to `./artifacts` and syncs the
      parent directory.
    - It verifies `./.loom-stage-<op-uuid>` matches `stage_identity`, deletes
-     it safely without following symlinks, and fsyncs the parent directory.
-   - It releases the uncommitted `v1` tag reservation (leaving the durable
-     snapshot `snap_01J...` safely preserved in the store) and removes the
-     journal file.
-   - It prints a clear summary explaining that `./artifacts` was restored to
-     its exact pre-sync state and that `loom sync ./artifacts --name v1` can be
-     re-run cleanly.
+     it safely without following symlinks, and syncs the parent directory.
+   - It releases the uncommitted `v1` tag reservation (leaving the already
+     committed snapshot `snap_01J...` in Tier 3, inspectable or pinnable via
+     `loom pin`) and removes the journal file.
+   - It always prints a concise recovery notice to `stderr` explaining that
+     `./artifacts` was restored to its exact pre-sync state and that
+     `loom sync ./artifacts --name v1` can be re-run cleanly.
 
 If instead `SIGKILL` hit *after* the swap succeeded (`./artifacts` already
 matches `stage_identity` and passes `root_tree_digest` verification) but before
 tag finalization and backup deletion, recovery classifies **State 3 (Verified
-Stage Installed)**: it finishes activating tag `v1`, verifies the backup is the
-owned original and unchanged, deletes the backup, and clears the journal.
+Stage Installed)**: it finishes activating the Tier 1 named pin `v1` (or
+finalizing an unnamed snapshot into Tier 3), verifies the backup is the owned
+original and unchanged, deletes the backup, clears the journal, and prints a
+concise notice to `stderr`.
 
 If a user manually intervened before running `loom`—for example, creating a
 brand-new `./artifacts` directory themselves while `.loom-backup-<op-uuid>` was
 still present—recovery observes an unknown directory identity at `./artifacts`
 and enters **State 4 (Ambiguous)**. Loom touches nothing, deletes nothing,
-keeps the snapshot pinned against GC, and prints the exact paths, identities,
-and safe inspection steps.
+keeps `reserved_tag` (`v1`) locked so a subsequent `loom sync --name v1` cannot
+silently hijack it, keeps the snapshot pinned at Tier 1 against GC, and prints
+the exact paths, identities, safe inspection steps, and how to clear the
+journal with `loom recover --ack-manual <op-uuid>` once manually resolved.
 
 ### Mental Model: Four Rules That Make `sync` Safe
 
 1. **Commit before touch:** Never rename or alter `<dir>` until all chunks,
    canonical `Tree`/`ChunkMap` objects, the SQLite snapshot record, and the
    independent `snapshots/<id>.meta` export are durably on disk.
-2. **Stay on the same volume:** Always stage in `<dir>`'s parent directory so
-   the swap is a local metadata rename, never a cross-device copy.
+2. **Stay on the same volume:** Always check free space and stage in `<dir>`'s
+   parent directory so the swap is a local metadata rename, never a
+   cross-device copy.
 3. **Inspect live identities, not stale phase strings:** Filesystem renames and
    journal writes cannot be one ACID transaction; recovery therefore decides
    what happened by reading OS directory identities on disk.
 4. **Preserve everything on ambiguity:** Whenever live state does not cleanly
-   match a known safe transition, stop immediately, protect GC roots, and show
-   the user the exact paths.
+   match a known safe transition, stop immediately, keep GC roots and
+   `reserved_tag` locked, and show the user the exact paths and manual
+   acknowledgment command.
 
 ## Reference-Level Explanation
 
 ### 1. CLI Contract and Startup Recovery
 
-#### `loom sync <dir> [--name <tag>]`
+#### `loom sync <dir> [--name <tag>] [--allow-lossy-metadata]`
 
 - **`<dir>` (required):** Path to an existing local directory to ingest and
   replace in place. Leading/trailing slashes are normalized, and the final path
   component is inspected with a non-following `lstat`/reparse check so a
   symlink pointing to a directory is rejected rather than replaced.
-- **`--name <tag>` (optional):** Attaches a unique human-readable tag to the
-  committed snapshot upon successful installation. Tag names must conform to
-  RFC 0002's tag syntax (non-empty UTF-8, no whitespace, no `:`, no path
-  separators). If `<tag>` already exists as an `active` or `reserved` tag in
-  `catalog.sqlite`, `loom sync` fails closed before reading `<dir>`.
+- **`--name <tag>` (optional):** Attaches a unique human-readable pin name to
+  the committed snapshot upon successful installation, promoting it to a
+  **Tier 1 named pin** (protected by `snapshots/<id>.meta`, never auto-evicted
+  until `loom unpin <tag|snapshot-id>`). Tag names must conform to RFC 0001 /
+  RFC 0002's pin-name syntax (non-empty UTF-8, no whitespace, no `:`, no path
+  separators). If `<tag>` already exists as an `active` pin or a `reserved` tag
+  in `catalog.sqlite` (including a `reserved_tag` held locked by an unresolved
+  State 4 journal), `loom sync` fails closed before reading `<dir>`.
+- **Unnamed `loom sync <dir>` (when `--name` is omitted):** Still commits a
+  crash-recoverable snapshot plus checksummed `snapshots/<id>.meta` export
+  *before touching `<dir>`* so an interrupted sync can never lose data. Once
+  the swap finalizes cleanly, the unnamed snapshot enters **Tier 3**
+  (budget-evictable after remote-reconstructible recipe caches), its temporary
+  crash-recovery `.meta` export is removed, and Loom prints a one-line hint
+  showing how to `loom pin <snapshot-id> --name <tag>` if the user wants it
+  permanent.
+- **`--allow-lossy-metadata` (optional):** Explicit opt-in that overrides
+  default fail-closed rejections for **Class 2** (security-policy/trust-boundary)
+  and **Class 3** (application/user/desktop-shell) host metadata (Section 3),
+  logging every dropped attribute (path, class, and attribute/ACL/ADS name) to
+  `stderr` before staging begins. This flag **never** overrides structural or
+  integrity preconditions (hardlinks, nested mounts, special files, non-symlink
+  reparse points, `setuid`/`setgid`/`sticky`/immutable flags, or path validity).
 - **Exit semantics:** Distinct non-zero exit classes allow scripts and CI to
   differentiate clean aborts where `<dir>` is guaranteed untouched (precondition
-  failure, tag collision, quiescence violation, pre-swap `ENOSPC`, pre-swap
-  Windows sharing violation) from states requiring operator attention
-  (ambiguous recovery state, post-swap deferred cleanup warning). All failure
-  modes emit structured `miette` diagnostics containing the exact offending
-  path, observed condition, confirmation of whether `<dir>` was modified, and
-  concrete remediation steps.
+  failure, tag collision, quiescence violation, pre-flight insufficient free
+  space, pre-swap `ENOSPC`, pre-swap Windows sharing violation) from states
+  requiring operator attention (ambiguous recovery state, post-swap deferred
+  cleanup warning). All failure modes emit structured `miette` diagnostics
+  containing the exact offending path, observed condition, confirmation of
+  whether `<dir>` was modified, and concrete remediation steps.
 
-#### `loom recover [--dry-run] [--op <uuid>]`
+#### `loom recover [--dry-run] [--op <uuid>] [--ack-manual <op-uuid>]`
 
 - Scans `~/.loom/store/v1/journal/` for pending `*.json` recovery journals
   (ordered by `op_uuid` timestamp, or filtered to `--op <uuid>`).
 - With `--dry-run`, acquires a shared store lock, inspects live filesystem
   identities for each journal, classifies it into State 1–4, and prints the
   exact action Loom would take without mutating any file or catalog row.
-- Without `--dry-run`, acquires the exclusive store lock and executes the
-  identity-based recovery state machine (Section 10) for every unambiguous
-  journal (States 1–3), halting with a detailed `miette` diagnostic on any
-  State 4 (Ambiguous) journal.
+- Without `--dry-run` or `--ack-manual`, acquires the exclusive store lock and
+  executes the identity-based recovery state machine (Section 10) for every
+  unambiguous journal (States 1–3), halting with a detailed `miette` diagnostic
+  on any State 4 (Ambiguous) journal.
+- With `--ack-manual <op-uuid>`, acquires the exclusive store lock and
+  dismisses a **State 4 (Ambiguous)** journal *only after* the operator has
+  manually inspected and reconciled `<dir>` and any sibling `.loom-stage-*` /
+  `.loom-backup-*` paths on disk. Loom verifies `<op-uuid>` corresponds to a
+  State 4 journal, refuses to run `--ack-manual` against States 1–3 (which
+  recover automatically), prints the dismissed paths, `snapshot_id`, and
+  released `reserved_tag`, removes `~/.loom/store/v1/journal/<op-uuid>.json`,
+  releases the locked `reserved_tag` in `catalog.sqlite`, and transitions any
+  unpinned in-flight snapshot out of `active_in_flight_ops` into Tier 3
+  (retaining its chunks in the store so `loom checkout <snapshot_id>` and
+  `loom pin <snapshot_id> --name <tag>` remain immediately available).
+  `--ack-manual` never renames or deletes user or sibling directories on disk.
 
 #### Automatic Startup Recovery Check
 
-- **Mutating commands** (`sync`, `ingest`, `checkout`, `gc`, `forget`, `rm`):
-  Before performing their own work, acquire the exclusive store lock and check
-  `~/.loom/store/v1/journal/`.
+- **Mutating commands** (`sync`, `ingest`, `checkout`, `lock`, `fetch`, `pin`,
+  `unpin`, `gc`): Before performing their own work, acquire the exclusive store
+  lock and check `~/.loom/store/v1/journal/`.
   - If any journal is in State 4 (Ambiguous), the command refuses to proceed
-    and prints the `loom recover` diagnostic report. This guarantees `loom gc`
-    and subsequent `loom sync` invocations never run against an unresolved
-    ambiguous state.
+    and prints the `loom recover` diagnostic report (including the locked
+    `reserved_tag` and `loom recover --ack-manual <op-uuid>` instructions).
+    This guarantees `loom gc` and subsequent `loom sync` invocations never run
+    against an unresolved ambiguous state.
   - For journals in States 1–3, startup recovery executes the deterministic
-    transition automatically and logs a concise notice to `stderr` describing
-    what was recovered. If a recovered operation targeted the same `<dir>`
-    currently being passed to `loom sync` and rolled back (State 1 or 2), Loom
-    proceeds cleanly with the new `loom sync` against the restored original.
-- **Read-only commands** (`status`, `list`, `inspect`, `verify`): Check
+    transition automatically and **always** prints a concise notice to `stderr`
+    identifying the `op_uuid`, target path, recovered state, and action taken
+    (never mutating user directories silently). If a recovered operation
+    targeted the same `<dir>` currently being passed to `loom sync` and rolled
+    back (State 1 or 2), Loom proceeds cleanly with the new `loom sync` against
+    the restored original.
+- **Read-only commands** (`status`, `cache`, `verify`): Check
   `~/.loom/store/v1/journal/` without mutating disk or catalog state; if any
   journal exists, print a prominent warning to `stderr` instructing the user to
   run `loom recover`.
 
-### 2. Store Locking and GC Coordination
+### 2. Store Locking, Three-Tier Durability, and GC Coordination
 
 In MAP, `loom sync` holds an **exclusive** OS lock (`fs4` `flock` / Windows
 `LockFileEx`) on `~/.loom/store/v1/lock` (RFC 0002) for the duration of the
@@ -310,17 +392,43 @@ operation. This prevents concurrent `loom gc`, concurrent `loom sync`, or
 competing mutators from racing on the store or on tag reservations within live
 processes.
 
+`loom sync` aligns directly with Loom's three-tier durability model
+(`ax:explicit-durability-boundaries`, RFC 0002, RFC 0004):
+
+- **Tier 1 — Never auto-evict:** Explicit pins created via `loom pin` /
+  `loom sync --name <tag>` (each backed by an independent checksummed
+  `snapshots/<id>.meta` export on disk until `loom unpin`) and active in-flight
+  operations (`active_in_flight_ops` recovery journals).
+- **Tier 2 — Live while referenced:** Artifacts referenced by existing project
+  `loom.lock` files on disk (tracked via weak path pointers in `catalog.sqlite`,
+  with no hidden `.loom-receipt` files inside working directories).
+- **Tier 3 — Budget-evictable cache:** Unreferenced remote recipe caches and
+  unnamed local `ingest`/`sync` snapshots, evicted under a cost/frequency-aware
+  policy that evicts remote-reconstructible caches before unnamed local
+  snapshots.
+
 Across process crashes, GC safety is enforced by two layers:
 
-1. **Committed durable snapshot:** Because commit-before-touch commits the
-   snapshot record in `catalog.sqlite` and exports `snapshots/<id>.meta` before
-   staging or swapping, the snapshot is already a durable GC root
-   (`durable_snapshots` in RFC 0004).
-2. **Active journal roots:** Every journal file present in
-   `~/.loom/store/v1/journal/` is an explicit `active_in_flight_ops` GC root.
-   Even if a journal is in State 4 (Ambiguous) or `catalog.sqlite` is rebuilt
-   from disk, `loom gc` treats every journaled `snapshot_id` and
-   `root_tree_digest` as pinned and refuses to collect their objects or chunks.
+1. **Pre-touch commit and `.meta` export:** Because commit-before-touch commits
+   the snapshot record in `catalog.sqlite` and exports `snapshots/<id>.meta`
+   before staging or swapping, **both named and unnamed syncs** are protected
+   as Tier 1 crash-recoverable state while the sync is in flight.
+2. **Active journal roots and tag locks:** Every journal file present in
+   `~/.loom/store/v1/journal/` is an explicit `active_in_flight_ops` Tier 1 GC
+   root. Even if a journal enters State 4 (Ambiguous) or `catalog.sqlite` is
+   rebuilt from disk, `loom gc` treats every journaled `snapshot_id` and
+   `root_tree_digest` as pinned, refuses to collect their objects or chunks,
+   and keeps any `reserved_tag` locked until `loom recover --ack-manual
+   <op-uuid>` clears the journal.
+
+Once a sync finalizes cleanly:
+- **`loom sync --name <tag>`** activates its **Tier 1 named pin** and retains
+  `snapshots/<id>.meta` permanently on disk until `loom unpin <tag|id>`.
+- **Unnamed `loom sync`** transitions out of in-flight Tier 1 protection into
+  **Tier 3** (budget-evictable after remote-reconstructible caches) and removes
+  its temporary crash-recovery `snapshots/<id>.meta` file after the catalog
+  finalization transaction commits so `snapshots/*.meta` strictly reflects
+  permanent Tier 1 pins upon catalog rebuild.
 
 ### 3. Fail-Closed Preconditions
 
@@ -337,11 +445,41 @@ diagnostic citing the exact path and rule violated.
 | No nested mounts | Every descendant directory and file has the exact same device/volume ID as `<dir>` | Unix `st_dev`; Windows volume serial & `GetVolumePathNameW` check |
 | No hardlinks | Every regular file has link count `== 1` | Unix `st_nlink == 1`; Windows `GetFileInformationByHandle` (`nNumberOfLinks == 1`) |
 | Supported entry kinds only | Only regular files, directories, and valid relative symlinks (RFC 0001) are permitted; reject FIFOs, sockets, block/char devices, doors, whiteouts | Unix `S_IFMT`; Windows attributes & reparse tag inspection |
-| No unsupported ACLs | Reject non-trivial POSIX/NFSv4/macOS ACLs and custom non-inherited Windows DACLs/SACLs | Linux `system.posix_acl_*` / `system.nfs4_acl`; macOS `acl_get_link_np(ACL_TYPE_EXTENDED)`; Windows security descriptor inspection |
-| No xattrs (v1 strict default) | Reject files/directories carrying extended attributes (see Unresolved Questions for `--allow-lossy-metadata`) | Linux `llistxattr`; macOS `listxattr(..., XATTR_NOFOLLOW)` |
-| No Windows ADS / non-symlink reparse points | Reject any NTFS/ReFS stream besides default `::$DATA`; reject junctions, volume mount points, cloud placeholder files (e.g., OneDrive), and AppExecLinks | `FindFirstStreamW` / `FindNextStreamW`; `FSCTL_GET_REPARSE_POINT` tag check (`IO_REPARSE_TAG_SYMLINK` with relative flag only) |
+| No unsupported ACLs | Reject non-trivial POSIX/NFSv4/macOS ACLs and custom non-inherited Windows DACLs/SACLs (Class 2 host metadata; overridable only with `--allow-lossy-metadata`) | Linux `system.posix_acl_*` / `system.nfs4_acl`; macOS `acl_get_link_np(ACL_TYPE_EXTENDED)`; Windows security descriptor inspection |
+| Host xattrs & Windows ADS | Classify every extended attribute and non-default NTFS/ReFS stream (`::$DATA` excluded) under the three-class host metadata boundary below: ignore Class 1 automatically; fail closed on Class 2 and Class 3 unless `--allow-lossy-metadata` is set | Linux `llistxattr`; macOS `listxattr(..., XATTR_NOFOLLOW)`; Windows `FindFirstStreamW` / `FindNextStreamW` |
+| No non-symlink reparse points | Reject junctions, volume mount points, cloud placeholder files (e.g., OneDrive), and AppExecLinks (never overridable by `--allow-lossy-metadata`) | Windows `FSCTL_GET_REPARSE_POINT` tag check (`IO_REPARSE_TAG_SYMLINK` with relative flag only) |
 | Representable permissions & flags | Reject `setuid` (`0o4000`), `setgid` (`0o2000`), `sticky` (`0o1000`), immutable/append-only flags (`uchg`/`schg`, `FS_IMMUTABLE_FL`, `FS_APPEND_FL`), unreadable files, non-writable/non-searchable directories, and owner-restricted modes (e.g., `0o600`) that would silently widen under the active process `umask` | Unix `st_mode`, `st_flags` (macOS/BSD), `FS_IOC_GETFLAGS` (Linux); Windows read-only/system/hidden-conflict checks |
-| RFC 0001 portable paths | Reject non-UTF-8 names, `.`, `..`, `/`, `\`, NUL, Windows reserved names, case/Unicode collisions on the target volume, absolute symlinks, and symlinks escaping `<dir>` | RFC 0001 canonical path & symlink validator |
+| RFC 0001 validity & target-volume projection | Reject non-UTF-8 names, empty names, `.`, `..`, `/`, `\`, NUL, duplicate exact byte names, absolute symlinks, symlinks escaping `<dir>`, and any path colliding on the current target volume (RFC 0001 storage validity + RFC 0002 target-volume projection) | RFC 0001 canonical path & symlink validator + RFC 0002 volume projection check |
+
+#### Three-Class Host Metadata Boundary *(Tentative — Validate in Stage 3)*
+
+Grounded in `ax:logical-identity-over-physical-layout`, RFC 0001's canonical
+`Tree` intentionally excludes host-local metadata (timestamps, ownership, inode
+identity, ACLs, extended attributes, and Alternate Data Streams). Replacing
+`<dir>` in place therefore discards host metadata that is not part of the
+canonical `Tree`. Neither extreme works well on real developer machines:
+rejecting every xattr unconditionally breaks on modern macOS because the kernel
+automatically attaches non-removable bookkeeping attributes such as
+`com.apple.provenance`, whereas silently stripping all metadata could silently
+strip security quarantines, Linux file capabilities, or application payload
+streams.
+
+`loom sync` therefore partitions non-canonical host metadata into three
+explicit classes:
+
+| Class | Scope & Examples | Default `loom sync` Behavior | With `--allow-lossy-metadata` |
+|---|---|---|---|
+| **Class 1: Kernel-synthesized ambient bookkeeping** | `mtime`, `uid`/`gid`, inode identity, and OS-injected non-removable bookkeeping xattrs (`com.apple.provenance`, `com.apple.macl` on macOS) | **Ignored automatically** (never causes rejection; not preserved across swap) | Ignored automatically |
+| **Class 2: Security-policy & trust-boundary metadata** | `com.apple.quarantine` (macOS), Windows `Zone.Identifier` ADS, Linux `security.capability` / `security.selinux`, POSIX/NFSv4/macOS/NTFS ACLs | **Fail closed** before touching `<dir>` with a `miette` diagnostic citing exact path, attribute, and class | **Drop & log** every dropped attribute (`path`, `class=security`, attribute name) to `stderr` before staging |
+| **Class 3: Application/user payload & desktop-shell metadata** | Arbitrary `user.*` xattrs, `com.apple.ResourceFork`, custom NTFS ADS, and `com.apple.FinderInfo` | **Fail closed** before touching `<dir>` with a `miette` diagnostic citing exact path, attribute, and class | **Drop & log** every dropped attribute (`path`, `class=app/user`, attribute name) to `stderr` before staging |
+
+Any unrecognized xattr namespace not explicitly listed in Class 1 is treated
+conservatively as **Class 3** (fail closed by default, overridable with
+`--allow-lossy-metadata` and logged). **Tentative status:** This exact
+three-class line—in particular placing `com.apple.FinderInfo` in Class 3 and
+keeping Class 1 strictly scoped to kernel-synthesized ambient bookkeeping—is
+explicitly marked **tentative** for validation during Stage 3 dogfooding
+(see Unresolved Questions).
 
 ### 4. Quiescence Detection Protocol
 
@@ -389,11 +527,13 @@ Loom captures a platform-native `FileIdentity` for every traversed entry and a
    full `FileIdentity` tuples against the snapshot captured in Stage 1.
    - If *any* entry was added, deleted, renamed, modified, re-linked, or had
      its metadata altered: abort before any rename. Delete the owned sibling
-     staging directory, release any `reserved_tag` in `catalog.sqlite`, delete
-     the journal, and exit with a quiescence-violation diagnostic. The
-     already-committed anonymous snapshot remains durably stored in
-     `~/.loom/store/v1/` (and its `snapshot_id` is printed in the diagnostic),
-     while `<dir>` retains the user's concurrent edits untouched.
+     staging directory, release any `reserved_tag` in `catalog.sqlite`,
+     transition the uncommitted snapshot to Tier 3 (removing its temporary
+     pre-touch `.meta` export), delete the journal, and exit with a
+     quiescence-violation diagnostic. The already-committed unnamed snapshot
+     remains stored in `~/.loom/store/v1/` (with its `snapshot_id` printed in
+     the diagnostic so the user can inspect or `loom pin` it if desired), while
+     `<dir>` retains the user's concurrent edits untouched.
 
 **Residual window:** A tiny race window inherently remains between the final
 rescan finishing and the kernel executing the rename syscall. No user-space
@@ -404,36 +544,65 @@ treats this protocol as defense-in-depth.
 ### 5. Commit-Before-Touch Protocol
 
 Before `<dir>` is touched (and before staging begins), Loom establishes the
-following strict durability sequence:
+following strict durability sequence for **both** named (`--name <tag>`) and
+unnamed `loom sync`:
 
 1. **Chunks durable:** Every new FastCDC chunk is written via
    `BlobStore::put_if_absent` (write temp file in `~/.loom/store/v1/tmp/`,
    verify digest, `fsync` temp file, atomic rename into
    `chunks/xx/<blake3>`, `fsync` shard directory).
 2. **Catalog commit:** Within a single SQLite transaction (`WAL`,
-   `synchronous=FULL`, `foreign_keys=ON`), insert canonical `ChunkMap` and
-   `Tree` objects into `objects(kind, digest, bytes)` plus edge tables
-   (`tree_edges`, `map_chunks`), insert the durable `snapshots` row
-   (`snapshot_id`, `root_tree_digest`, pinned `map_digest` selections,
-   `origin = 'sync'`, `durability = 'durable'`), and—if `--name <tag>` was
-   passed—insert a tag reservation row `(tag, snapshot_id, op_uuid,
-   state = 'reserved')` enforcing uniqueness across both `active` and
-   `reserved` tags.
+   `synchronous=FULL`, `foreign_keys=ON`, plus `PRAGMA fullfsync = ON` on
+   macOS), insert canonical `ChunkMap` and `Tree` objects into
+   `objects(kind, digest, bytes)` plus edge tables (`tree_edges`, `map_chunks`),
+   insert the in-flight `snapshots` row (`snapshot_id`, `root_tree_digest`,
+   pinned `map_digest` selections, `origin = 'sync'`), and—if `--name <tag>`
+   was passed—insert a tag reservation row `(tag, snapshot_id, op_uuid,
+   state = 'reserved')` enforcing uniqueness across active Tier 1 pins and all
+   `reserved` tags (including tags locked by unresolved State 4 journals).
 3. **Independent `.meta` export:** Write the checksummed
-   `~/.loom/store/v1/snapshots/<snapshot_id>.meta` export (temp file + `fsync`
-   + atomic rename + `fsync` `snapshots/` directory) as defined in RFC 0002 so
-   the durable snapshot and its pinned `ChunkMap` selections can be rebuilt
-   even if `catalog.sqlite` is completely lost.
+   `~/.loom/store/v1/snapshots/<snapshot_id>.meta` export (temp file + durable
+   sync + atomic rename + durable sync of `snapshots/` directory, using
+   `F_FULLFSYNC` on macOS) as defined in RFC 0002 so the in-flight snapshot and
+   its pinned `ChunkMap` selections can be rebuilt even if `catalog.sqlite` is
+   completely lost before swap finalization.
 
 Only after Step 3 returns success may Loom create the sibling staging directory
-or touch anything in `parent(<dir>)`.
+or touch anything in `parent(<dir>)`. Upon clean post-swap finalization
+(Section 8), named syncs (`--name <tag>`) promote into permanent **Tier 1 named
+pins** retaining `snapshots/<snapshot_id>.meta` until `loom unpin`, whereas
+unnamed syncs transition into **Tier 3** (budget-evictable after
+remote-reconstructible caches) and remove their temporary crash-recovery `.meta`
+export.
 
-### 6. Same-Volume Sibling Staging
+### 6. Pre-Flight Space Check and Same-Volume Sibling Staging
 
 Let `P = parent(<dir>)`, `target_name = file_name(<dir>)`, and `op_uuid` be a
 freshly generated UUIDv7.
 
-1. **Create staging directory & initial journal:** Create empty sibling
+1. **Pre-flight free-space guardrail (`estimated_stage_bytes + 5%`):** Before
+   creating `stage_path` or writing any staged files, Loom queries user-available
+   free space on `P`'s filesystem via `statvfs` (`f_bavail * f_frsize` on Unix)
+   or `GetDiskFreeSpaceExW` (`lpFreeBytesAvailableToCaller` on Windows).
+   - Loom computes `estimated_stage_bytes` conservatively from the committed
+     tree: on non-CoW volumes, volumes distinct from `~/.loom/store/v1/chunks/`,
+     or volumes whose CoW capability cannot be confirmed ahead of time,
+     `estimated_stage_bytes` equals the full `logical_bytes` of regular files
+     plus directory/inode metadata overhead; on a confirmed same-volume CoW
+     filesystem, `estimated_stage_bytes` still accounts for all multi-chunk
+     files (which stream-assemble as independent blocks) plus metadata overhead.
+   - If `available_bytes < ceil(estimated_stage_bytes * 1.05)`, Loom aborts
+     immediately before creating any sibling directory, releases any
+     `reserved_tag`, transitions the pre-committed snapshot to Tier 3 (removing
+     its temporary `.meta` export), and emits a clear `miette` diagnostic
+     reporting the target volume, required space (`estimated_stage_bytes + 5%`),
+     observed available space, confirmation that `<dir>` was untouched, and
+     remediation steps (free disk space or run `loom gc` if the store shares
+     the volume).
+   - This pre-flight check is an early guardrail, *not* a replacement for
+     mid-staging `ENOSPC` handling (concurrent processes may consume free space
+     after the check); full `ENOSPC` cleanup and rollback remain mandatory.
+2. **Create staging directory & initial journal:** Create empty sibling
    directory `stage_path = P / ".loom-stage-<op-uuid>"` using exclusive
    creation (`mkdir` without overwriting; fail closed on collision). Capture
    `parent_identity`, `source_identity`, and `stage_identity`, and write the
@@ -441,7 +610,7 @@ freshly generated UUIDv7.
    files. Writing the journal at this point ensures that even a crash or
    `ENOSPC` mid-staging leaves a tracked, self-cleaning staging directory and
    prevents orphaned tag reservations.
-2. **Materialize verified tree:** Materialize `root_tree_digest` into
+3. **Materialize verified tree:** Materialize `root_tree_digest` into
    `stage_path` using RFC 0002's materialization engine:
    - Single-chunk regular files call `BlobStore::try_clone_into`; if
      `CloneOutcome::Unsupported`, fall back to a verified streaming copy. Set
@@ -452,20 +621,22 @@ freshly generated UUIDv7.
    - Symlinks create validated relative symlinks.
    - Record exact per-file counters (`cloned`, `copied`, `stream_assembled`,
      bytes, counts) for telemetry.
-3. **Verify and sync staged tree:** Confirm that every staged file's size,
-   content digest (verified during streaming assembly and verified by reading
-   back cloned single-chunk files in v1 so silent store corruption cannot be
-   swapped over `<dir>`), mode bit, and directory structure reconstruct
-   `root_tree_digest` exactly. No receipt or hidden marker files are written
-   inside `stage_path` (preserving RFC 0002's clean-workspace invariant).
-   `fsync` every staged regular file, `fsync` every staged subdirectory
-   bottom-up, `fsync` `stage_path`, and `fsync` `P`.
+4. **Verify and sync staged tree:** Confirm that every staged file's size,
+   content digest (verified during streaming assembly and verified on cloned
+   single-chunk files per Section 12 / Unresolved Questions), mode bit, and
+   directory structure reconstruct `root_tree_digest` exactly. No receipt or
+   hidden marker files are written inside `stage_path` (preserving RFC 0002's
+   clean-workspace invariant). Sync every staged regular file and subdirectory
+   bottom-up using standard `fsync` (Unix) / `FlushFileBuffers` (Windows), sync
+   `stage_path`, and execute the pre-swap parent-directory durability barrier
+   on `P` (using `fcntl(parent_fd, F_FULLFSYNC)` on macOS rather than per-file
+   `F_FULLFSYNC`, as specified in Section 9).
 
 ### 7. Durable Recovery Journal Specification
 
 Journals live at `~/.loom/store/v1/journal/<op-uuid>.json` and are always
-written atomically via temp file in `journal/` + `fsync` + rename + `fsync`
-`journal/`.
+written atomically via temp file in `journal/` + durable sync + rename +
+durable sync of `journal/` (using `F_FULLFSYNC` on macOS).
 
 To detect torn or corrupted journal files without relying on JSON
 canonicalization rules, each journal uses a human-inspectable two-part text
@@ -520,8 +691,9 @@ blake3:4e91c7d82a6f0b3e5c1a9d8f7e6b5a4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a
 ### 8. Journaled Swap Protocol
 
 Immediately after Stage 3 of quiescence detection (final rescan of `<dir>`)
-succeeds, Loom updates the journal to `phase = "staged"` (atomic write + fsync
-+ fsync `journal/`) and executes one of three platform swap strategies:
+succeeds, Loom updates the journal to `phase = "staged"` (atomic write + durable
+sync + sync `journal/`, using `F_FULLFSYNC` on macOS) and executes one of three
+platform swap strategies:
 
 #### Path A: Atomic Directory Exchange (Linux & macOS where supported)
 
@@ -535,7 +707,8 @@ succeeds, Loom updates the journal to `phase = "staged"` (atomic write + fsync
 - **Result:** In a single atomic kernel transition with **zero visibility gap**,
   `target_name` now points to `stage_identity` and `stage_name` (serving as
   `backup_name`) now points to `source_identity`.
-- Immediately call `fsync(parent_fd)` and persist `phase = "swapped"`.
+- Immediately sync `parent_fd` (`fsync` on Linux; `F_FULLFSYNC` on macOS) and
+  persist `phase = "swapped"`.
 
 #### Path B: Journaled Two-Rename (POSIX fallback)
 
@@ -543,15 +716,18 @@ succeeds, Loom updates the journal to `phase = "staged"` (atomic write + fsync
    backup_name` using `renameat2(..., RENAME_NOREPLACE)` on Linux or
    `renameatx_np(..., RENAME_EXCL)` on macOS when available, otherwise
    `renameat` after verifying absence under exclusive lock.
-2. Call `fsync(parent_fd)` and persist `phase = "orig_moved_to_backup"`.
+2. Sync `parent_fd` (`fsync` on Linux; `F_FULLFSYNC` on macOS) and persist
+   `phase = "orig_moved_to_backup"`.
 3. Rename `stage_name -> target_name` via `renameat`.
    - If Step 3 fails for any reason, immediately attempt rollback
-     `backup_name -> target_name`, call `fsync(parent_fd)`, confirm
+     `backup_name -> target_name`, sync `parent_fd`, confirm
      `identity(target_name) == source_identity`, clean up `stage_name`, release
-     `reserved_tag`, remove the journal, and return the error. If rollback
-     itself fails, leave the journal intact and direct the user to `loom
-     recover`.
-4. Call `fsync(parent_fd)` and persist `phase = "swapped"`.
+     `reserved_tag`, transition the uncommitted snapshot to Tier 3 (removing
+     its temporary `.meta` export), remove the journal, and return the error.
+     If rollback itself fails, leave the journal intact and direct the user to
+     `loom recover`.
+4. Sync `parent_fd` (`fsync` on Linux; `F_FULLFSYNC` on macOS) and persist
+   `phase = "swapped"`.
 
 **Visibility gap acknowledgment:** Between Step 1 and Step 3, `<dir>` briefly
 does not exist at `target_path`. Any concurrent process observing `<dir>`
@@ -570,10 +746,11 @@ non-atomic cross-volume copy):
    `MoveFileExW(target_path, backup_path, MOVEFILE_WRITE_THROUGH)`.
    - On `ERROR_SHARING_VIOLATION` (32) or `ERROR_ACCESS_DENIED` (5): `<dir>`
      was never moved. Clean up owned `stage_path`, release `reserved_tag`,
-     delete the journal, and emit an actionable `miette` diagnostic stating
-     that an open handle prevented moving `<dir>` (noting common causes: open
-     shell inside `<dir>`, editor/IDE, Explorer window, or antivirus scanner)
-     and confirming `<dir>` was left untouched.
+     transition the uncommitted snapshot to Tier 3 (removing its temporary
+     `.meta` export), delete the journal, and emit an actionable `miette`
+     diagnostic stating that an open handle prevented moving `<dir>` (noting
+     common causes: open shell inside `<dir>`, editor/IDE, Explorer window, or
+     antivirus scanner) and confirming `<dir>` was left untouched.
 2. Persist `phase = "orig_moved_to_backup"` in the journal (and attempt parent
    directory handle flush where permitted).
 3. Call `MoveFileExW(stage_path, target_path, MOVEFILE_WRITE_THROUGH)` (with a
@@ -583,16 +760,26 @@ non-atomic cross-volume copy):
      `ERROR_ACCESS_DENIED`): immediately restore
      `MoveFileExW(backup_path, target_path, MOVEFILE_WRITE_THROUGH)` with
      bounded retry. If restore succeeds, verify `identity(target_path) ==
-     source_identity`, delete `stage_path`, release `reserved_tag`, delete the
-     journal, and report the sharing violation cleanly. If restore is also
-     blocked, preserve the journal untouched and instruct the user to close
+     source_identity`, delete `stage_path`, release `reserved_tag`, transition
+     the uncommitted snapshot to Tier 3 (removing its temporary `.meta` export),
+     delete the journal, and report the sharing violation cleanly. If restore is
+     also blocked, preserve the journal untouched and instruct the user to close
      open handles and run `loom recover`.
 4. Persist `phase = "swapped"` in the journal.
 
 #### Post-Swap Finalization and Owned Backup Cleanup (All Paths)
 
-1. In `catalog.sqlite` (`synchronous=FULL`), mark the sync operation finalized
-   and promote any `reserved_tag` from `'reserved'` to `'active'`.
+1. In `catalog.sqlite` (`synchronous=FULL`, plus `PRAGMA fullfsync = ON` on
+   macOS), mark the sync operation finalized:
+   - **If `--name <tag>` was specified:** Promote `reserved_tag` from
+     `'reserved'` to an active **Tier 1 named pin**, keeping
+     `snapshots/<snapshot_id>.meta` permanently on disk (updated/recorded with
+     the active pin) until `loom unpin`.
+   - **If `--name` was omitted:** Transition the snapshot from in-flight Tier 1
+     protection into **Tier 3** (budget-evictable unnamed local snapshot,
+     evicted after remote-reconstructible caches) and, once the SQLite
+     transaction commits, unlink its temporary pre-touch
+     `snapshots/<snapshot_id>.meta` export and sync `snapshots/`.
 2. Persist `phase = "finalized"` in the journal.
 3. Inspect the backup slot (`backup_name`, or `stage_name` under
    `atomic_exchange`): verify it matches `source_identity`, resides on
@@ -603,13 +790,14 @@ non-atomic cross-volume copy):
    directory is now authorized (so if deletion is interrupted mid-tree,
    recovery knows why the backup is partial and may safely resume deleting it).
 5. Recursively delete the backup directory using no-follow directory traversal,
-   then `fsync(parent_fd)` (POSIX).
+   then sync `parent_fd` (POSIX; `F_FULLFSYNC` on macOS).
    - If deletion fails due to a transient lock (e.g., Windows antivirus holding
      a file inside `.loom-backup-<op-uuid>`), keep the journal at
      `phase = "cleaning_backup"`, report `cleanup: pending (<backup_path>)` in
      telemetry, and let the next `loom recover` or startup check finish
      cleanup once the lock clears.
-6. Delete `~/.loom/store/v1/journal/<op-uuid>.json` and `fsync` `journal/`.
+6. Delete `~/.loom/store/v1/journal/<op-uuid>.json` and sync `journal/`
+   (`F_FULLFSYNC` on macOS).
 
 ### 9. Process-Crash vs. Power-Loss Durability Boundaries
 
@@ -622,27 +810,28 @@ RFC 0003 distinguishes two durability domains explicitly
   directory-entry state across process termination, every interrupted point is
   deterministically resolved by the Section 10 state machine.
 - **Power-loss and kernel-panic recovery (platform- and hardware-bounded):**
-  - **Linux (`ext4`, `btrfs`, `xfs`):** `fsync` on files, directories, parent
-    directories, and SQLite (`synchronous=FULL`) enforces write ordering to
-    durable storage whenever the filesystem mount and storage controller honor
-    write barriers / FUA.
-  - **macOS (`APFS`):** POSIX `fsync(2)` flushes to the drive's volatile write
-    cache rather than guaranteeing physical media persistence; true media flush
-    requires `fcntl(fd, F_FULLFSYNC)` (and SQLite `PRAGMA fullfsync = ON`).
-    Loom uses `F_FULLFSYNC` at critical durability barriers (`.meta` exports,
-    journal writes, SQLite commits, and the pre-swap parent directory barrier),
-    while the exact per-staged-file `F_FULLFSYNC` vs. barrier-only policy is
-    tracked in Unresolved Questions.
-  - **Windows (`NTFS`, `ReFS`):** `FlushFileBuffers` flushes file contents and
-    `MOVEFILE_WRITE_THROUGH` requests write-through metadata renames. NTFS and
-    ReFS metadata journals keep the volume structurally consistent after power
-    loss, but unprivileged directory-handle flushing can be restricted or
-    ignored by drivers; write-ordering guarantees across directory renames and
-    journal files under sudden power loss are therefore weaker than POSIX
-    `fsync(dir_fd)`.
-  - Across all operating systems, no unprivileged user-space binary can defeat
-    storage hardware that lies about cache flushes or mounts configured with
-    barriers disabled.
+  On macOS, POSIX `fsync(2)` flushes only to the drive's volatile write cache
+  rather than guaranteeing physical media persistence; true media persistence
+  requires `fcntl(fd, F_FULLFSYNC)`. Calling `F_FULLFSYNC` on every staged file
+  in a 10,000-file tree on APFS is prohibitively slow, so RFC 0003 settles on
+  **barrier-only `F_FULLFSYNC` on macOS**:
+  - Staged regular files and staged subdirectories use standard `fsync(2)`.
+  - `fcntl(fd, F_FULLFSYNC)` is enforced at every durability barrier:
+    1. `snapshots/<id>.meta` exports and `snapshots/` directory sync;
+    2. recovery journal writes (`journal/<op-uuid>.json`) and `journal/`
+       directory sync;
+    3. SQLite WAL commits (`synchronous=FULL` with `PRAGMA fullfsync = ON`);
+    4. pre-swap and post-swap `parent_fd` directory barriers.
+
+| Platform & Filesystem | Sync Primitives Used | Process-Crash Guarantee (`SIGKILL`/OOM) | Power-Loss / Kernel-Panic Guarantee |
+|---|---|---|---|
+| **Linux (`ext4`, `Btrfs`, `XFS`)** | `fsync` on chunks, `.meta`, journals, staged files/dirs, and `parent_fd`; SQLite `WAL` + `synchronous=FULL` | **Full deterministic recovery** via States 1–3 (or fail-closed State 4 on external interference) | **Ordered barrier durability** whenever mount options and storage hardware honor write barriers / FUA |
+| **macOS (`APFS`)** | Standard `fsync` on staged files/subdirs; **barrier-only `F_FULLFSYNC`** on `.meta` exports, journals, SQLite (`PRAGMA fullfsync = ON`), and pre-/post-swap `parent_fd` barriers | **Full deterministic recovery** via States 1–3 (or fail-closed State 4 on external interference) | **Barrier-ordered media persistence** for committed store state, journals, and swap boundaries (APFS COW transaction + `F_FULLFSYNC` flushes drive write cache at each barrier before exposing the swap) |
+| **Windows (`NTFS`, `ReFS`)** | `FlushFileBuffers` on chunks, `.meta`, journals, staged files, and SQLite (`synchronous=FULL`); `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` | **Full deterministic recovery** via States 1–3 (or fail-closed State 4 on external interference) | **Volume metadata consistency, weaker cross-directory ordering:** NTFS/ReFS journals keep volume structure intact, but unprivileged directory-handle flushing can be restricted or ignored by drivers, so cross-file rename/journal ordering across sudden power loss is weaker than POSIX `fsync(dir_fd)` / `F_FULLFSYNC` |
+
+Across all operating systems, no unprivileged user-space binary can defeat
+storage hardware that lies about cache flushes or filesystems mounted with
+barriers disabled.
 
 ### 10. Identity-Based Crash Recovery State Machine
 
@@ -701,11 +890,11 @@ X=Stage`; post-swap is `T=Stage, X=Source`.)*
 
 | State | Live Filesystem Condition | Recovery Action |
 |---|---|---|
-| **State 1: Original Intact** | `T == Source`, and either (`two_rename_*`: `B == Absent`, `S ∈ {Stage, Absent}`) or (`atomic_exchange`: `X ∈ {Stage, Absent}`) | Abort sync. Release `reserved_tag` for `op_uuid` (keep committed durable snapshot). If `S == Stage` (or `X == Stage`), recursively delete owned stage dir (no-follow) and `fsync(parent)`. Delete journal. |
-| **State 2: Original Missing, Backup Intact** | `T == Absent`, `B == Source`, `S ∈ {Stage, Absent}` (`two_rename_*` only) | Restore `B -> T`, `fsync(parent)`, verify `identity(T) == Source`. Release `reserved_tag`. If `S == Stage`, recursively delete owned `S` and `fsync(parent)`. Delete journal. |
-| **State 3a: Stage Installed (Pre-Cleanup)** | `T == Stage`, `phase ∈ {"staging", "staged", "orig_moved_to_backup", "swapped", "finalized"}`, and either (`two_rename_*`: `B ∈ {Source, Absent}`, `S == Absent`) or (`atomic_exchange`: `X ∈ {Source, Absent}`) | Verify live contents of `T` match `journal.root_tree_digest` (if mismatch -> **State 4**). Finalize snapshot & activate `reserved_tag` in `catalog.sqlite`. If backup slot (`B` or `X`) `== Source`, verify it is unchanged relative to pre-swap snapshot (if modified -> **State 4**), persist `phase = "cleaning_backup"`, delete owned backup, `fsync(parent)`. Delete journal. |
-| **State 3b: Stage Installed (Resuming Cleanup)** | `T == Stage`, `phase == "cleaning_backup"`, and either (`two_rename_*`: `B ∈ {Source, Absent}`, `S == Absent`) or (`atomic_exchange`: `X ∈ {Source, Absent}`) | Finalization and backup deletion were already authorized. Do *not* require `T` to still match `root_tree_digest` (the user may have edited their active directory since swap) and do *not* require backup to be complete (an earlier kill may have deleted part of it). Confirm backup slot (`B` or `X`) still has `source_identity` if present (if `Other` -> **State 4**), resume deleting owned backup, `fsync(parent)`, and delete journal. |
-| **State 4: Ambiguous** | Any other combination—including corrupt journal, missing/changed `parent_identity`, `Other` identity in `T`/`B`/`S`, both `T` and `B` missing, pre-cleanup digest mismatch on `T`, or unexpected modification of `B` | **Preserve everything untouched.** Do not rename or delete any directory, do not delete the journal, keep `snapshot_id`/`root_tree_digest` pinned as GC roots. Emit a `miette` report listing the journal path, `op_uuid`, exact paths and observed vs. expected identities for `parent`/`target`/`backup`/`stage`, the safe `snapshot_id` recoverable via `loom checkout`, and next steps. |
+| **State 1: Original Intact** | `T == Source`, and either (`two_rename_*`: `B == Absent`, `S ∈ {Stage, Absent}`) or (`atomic_exchange`: `X ∈ {Stage, Absent}`) | Abort sync. Release `reserved_tag` for `op_uuid` and transition the uncommitted snapshot to Tier 3 (removing its temporary pre-touch `.meta` export while keeping the snapshot available for `loom checkout` / `loom pin`). If `S == Stage` (or `X == Stage`), recursively delete owned stage dir (no-follow) and sync `parent`. Delete journal. Always emit a concise recovery notice to `stderr`. |
+| **State 2: Original Missing, Backup Intact** | `T == Absent`, `B == Source`, `S ∈ {Stage, Absent}` (`two_rename_*` only) | Restore `B -> T`, sync `parent`, verify `identity(T) == Source`. Release `reserved_tag` and transition the uncommitted snapshot to Tier 3 (removing its temporary pre-touch `.meta` export). If `S == Stage`, recursively delete owned `S` and sync `parent`. Delete journal. Always emit a concise recovery notice to `stderr`. |
+| **State 3a: Stage Installed (Pre-Cleanup)** | `T == Stage`, `phase ∈ {"staging", "staged", "orig_moved_to_backup", "swapped", "finalized"}`, and either (`two_rename_*`: `B ∈ {Source, Absent}`, `S == Absent`) or (`atomic_exchange`: `X ∈ {Source, Absent}`) | Verify live contents of `T` match `journal.root_tree_digest` (if mismatch -> **State 4**). Finalize snapshot in `catalog.sqlite`: activate `reserved_tag` as a Tier 1 named pin (retaining `snapshots/<id>.meta`) if present, or transition unnamed sync to Tier 3 (removing temporary `.meta`). If backup slot (`B` or `X`) `== Source`, verify it is unchanged relative to pre-swap snapshot (if modified -> **State 4**), persist `phase = "cleaning_backup"`, delete owned backup, sync `parent`. Delete journal. Always emit a concise recovery notice to `stderr`. |
+| **State 3b: Stage Installed (Resuming Cleanup)** | `T == Stage`, `phase == "cleaning_backup"`, and either (`two_rename_*`: `B ∈ {Source, Absent}`, `S == Absent`) or (`atomic_exchange`: `X ∈ {Source, Absent}`) | Finalization and backup deletion were already authorized. Do *not* require `T` to still match `root_tree_digest` (the user may have edited their active directory since swap) and do *not* require backup to be complete (an earlier kill may have deleted part of it). Confirm backup slot (`B` or `X`) still has `source_identity` if present (if `Other` -> **State 4**), resume deleting owned backup, sync `parent`, and delete journal. Always emit a concise recovery notice to `stderr`. |
+| **State 4: Ambiguous** | Any other combination—including corrupt journal, missing/changed `parent_identity`, `Other` identity in `T`/`B`/`S`, both `T` and `B` missing, pre-cleanup digest mismatch on `T`, or unexpected modification of `B` | **Preserve everything untouched.** Do not rename or delete any directory, do not delete the journal, keep `snapshot_id`/`root_tree_digest`/`snapshots/<id>.meta` pinned at Tier 1 against GC, and **keep `reserved_tag` locked** in `catalog.sqlite` so a competing `loom sync --name <tag>` cannot hijack it. Emit a `miette` report listing the journal path, `op_uuid`, locked `reserved_tag` (if any), exact paths and observed vs. expected identities for `parent`/`target`/`backup`/`stage`, the safe `snapshot_id` recoverable via `loom checkout`, and instructions to resolve manually and then dismiss the journal via `loom recover --ack-manual <op-uuid>`. |
 
 **Interrupted cleanup invariant:** Recursive deletion during recovery *only*
 operates on a directory whose top-level `DirIdentity` matches the recorded
@@ -717,7 +906,8 @@ so a symlink inside the directory can never redirect deletion outside it.
 
 Upon completion, `loom sync` emits observed operational metrics only:
 
-- **Identity:** `snapshot_id`, optional `tag`, `root_tree_digest`.
+- **Identity & durability tier:** `snapshot_id`, optional Tier 1 pin `tag`
+  (or `Tier 3 unnamed`), `root_tree_digest`.
 - **Store ingest bytes:** `logical_bytes` (sum of regular file sizes in
   `<dir>`), `new_chunk_bytes` + `new_chunk_count`, and `reused_chunk_bytes` +
   `reused_chunk_count` (deduplicated against `~/.loom/store/v1/chunks/`).
@@ -728,8 +918,15 @@ Upon completion, `loom sync` emits observed operational metrics only:
   - `stream_assembled_files` / `stream_assembled_bytes` (multi-chunk direct
     streaming assembly)
   - `empty_files`, `symlinks`, `directories` (shown in verbose mode)
+- **Dropped lossy metadata (when `--allow-lossy-metadata` is used):** Exact
+  count of dropped Class 2 and Class 3 attributes (in addition to the per-entry
+  attribute log emitted to `stderr`).
 - **Operational status:** `elapsed` wall-clock duration and `cleanup` status
   (`complete` or `pending (<backup_path>)`).
+- **Unnamed promotion hint:** When `--name <tag>` was omitted, print a single
+  trailing hint line showing `loom pin <snapshot-id> --name <tag>` so users
+  know the unnamed snapshot is Tier 3 budget-evictable and how to make it a
+  permanent Tier 1 pin.
 
 **Prohibited inference:** Loom MUST NOT compute or display "disk space saved"
 from `reused_chunk_bytes` or `cloned_bytes`. Physical disk savings depend on
@@ -745,20 +942,21 @@ an automated failure-injection suite covering every row below:
 | Failure Class | Injection Point | Required Observable Outcome |
 |---|---|---|
 | **Process kill (`SIGKILL`) — Pre-commit** | Mid chunk write; after DB commit before `.meta` export | `<dir>` untouched; no active journal; unreferenced chunks reclaimable by `loom gc` |
-| **Process kill — During staging** | Mid file materialization inside `.loom-stage-<op-uuid>` (`phase = "staging"`) | State 1 recovery deletes owned `.loom-stage-*`, releases `reserved_tag`, clears journal; `<dir>` untouched |
-| **Process kill — Pre-swap** | After `phase = "staged"`, before first rename | State 1 recovery aborts cleanly, deletes stage, releases tag; `<dir>` untouched |
-| **Process kill — Stale phase after `orig -> backup`** | Immediately after `orig -> backup` rename, *before* updating journal from `"staged"` to `"orig_moved_to_backup"` | Proves recovery ignores stale `phase`: State 2 restores `backup -> orig`, deletes stage, releases tag, clears journal |
-| **Process kill — Mid two-rename** | After `phase = "orig_moved_to_backup"`, before `stage -> orig` | State 2 restores `backup -> orig`, cleans stage, releases tag, clears journal |
-| **Process kill — Stale phase after swap** | Immediately after `stage -> orig` (or `RENAME_EXCHANGE` / `RENAME_SWAP`), *before* updating journal to `"swapped"` | State 3a verifies `root_tree_digest` on `<dir>`, finalizes DB & tag, verifies & deletes backup, clears journal |
-| **Process kill — Pre-cleanup** | After `phase = "finalized"`, before deleting backup | State 3a verifies backup unchanged, transitions to `cleaning_backup`, deletes backup, clears journal |
-| **Process kill — Mid backup deletion** | After deleting half of backup entries (`phase = "cleaning_backup"`), plus user edits a file inside active `<dir>` | State 3b resumes deleting owned backup without falsely flagging active `<dir>` edits as ambiguous; clears journal |
-| **Process kill — Post-cleanup** | After backup deleted, before journal unlinked | State 3b sees `B == Absent`, clears journal cleanly |
+| **Process kill — During staging** | Mid file materialization inside `.loom-stage-<op-uuid>` (`phase = "staging"`) | State 1 recovery deletes owned `.loom-stage-*`, releases `reserved_tag`, clears journal, emits `stderr` notice; `<dir>` untouched |
+| **Process kill — Pre-swap** | After `phase = "staged"`, before first rename | State 1 recovery aborts cleanly, deletes stage, releases tag, emits `stderr` notice; `<dir>` untouched |
+| **Process kill — Stale phase after `orig -> backup`** | Immediately after `orig -> backup` rename, *before* updating journal from `"staged"` to `"orig_moved_to_backup"` | Proves recovery ignores stale `phase`: State 2 restores `backup -> orig`, deletes stage, releases tag, clears journal, emits `stderr` notice |
+| **Process kill — Mid two-rename** | After `phase = "orig_moved_to_backup"`, before `stage -> orig` | State 2 restores `backup -> orig`, cleans stage, releases tag, clears journal, emits `stderr` notice |
+| **Process kill — Stale phase after swap** | Immediately after `stage -> orig` (or `RENAME_EXCHANGE` / `RENAME_SWAP`), *before* updating journal to `"swapped"` | State 3a verifies `root_tree_digest` on `<dir>`, finalizes DB & Tier 1 pin (or Tier 3 transition), verifies & deletes backup, clears journal, emits `stderr` notice |
+| **Process kill — Pre-cleanup** | After `phase = "finalized"`, before deleting backup | State 3a verifies backup unchanged, transitions to `cleaning_backup`, deletes backup, clears journal, emits `stderr` notice |
+| **Process kill — Mid backup deletion** | After deleting half of backup entries (`phase = "cleaning_backup"`), plus user edits a file inside active `<dir>` | State 3b resumes deleting owned backup without falsely flagging active `<dir>` edits as ambiguous; clears journal, emits `stderr` notice |
+| **Process kill — Post-cleanup** | After backup deleted, before journal unlinked | State 3b sees `B == Absent`, clears journal cleanly, emits `stderr` notice |
+| **Pre-flight insufficient free space** | Target volume available space below `estimated_stage_bytes + 5%` (`statvfs` / `GetDiskFreeSpaceExW`) | Aborts before creating `.loom-stage-*`; `<dir>` untouched; `reserved_tag` released; clear `miette` diagnostic reports required vs. available bytes |
 | **Disk full (`ENOSPC`)** | During chunk write; during `.meta` export; during sibling staging; during journal write | `<dir>` untouched; temp/staging files cleaned; `miette` identifies whether store volume or target volume ran out of space |
 | **Windows sharing violation** | Open file handle inside `<dir>` during `orig -> backup`; handle inside `stage` during `stage -> orig`; handle inside `backup` during cleanup | Pre-swap lock aborts leaving `<dir>` untouched; mid-swap lock rolls back `backup -> orig`; cleanup lock finalizes sync with `cleanup: pending` and completes on `loom recover` |
 | **Concurrent mutation** | Modify file mid-read; add/delete/modify file during staging | Caught by post-read check or final rescan; `<dir>` untouched with user's edits preserved; stage cleaned; tag released |
-| **Concurrent `loom gc`** | Live `loom gc` alongside `loom sync`; `loom gc` immediately after crash at every boundary (including State 4 Ambiguous) | Live `gc` serialized by exclusive store lock; post-crash `gc` runs recovery first and never collects any chunk referenced by a durable snapshot or active journal |
-| **Ambiguous external interference** | After crash in State 2, user creates a new directory at `<dir>`; or replaces `backup` with another directory; or truncates journal file | State 4 triggers; zero files renamed or deleted; journal and GC roots preserved; exact paths and identities reported |
-| **Catalog wipe after commit** | Delete `catalog.sqlite` after commit-before-touch | Catalog rebuilds snapshot from `snapshots/<id>.meta` + chunks (RFC 0002); `loom checkout <snapshot_id>` reproduces `<dir>` bit-for-bit |
+| **Concurrent `loom gc`** | Live `loom gc` alongside `loom sync`; `loom gc` immediately after crash at every boundary (including State 4 Ambiguous) | Live `gc` serialized by exclusive store lock; post-crash `gc` runs recovery first and never collects any chunk referenced by a Tier 1 pin or active journal |
+| **Ambiguous external interference** | After crash in State 2, user creates a new directory at `<dir>`; or replaces `backup` with another directory; or truncates journal file | State 4 triggers; zero files renamed or deleted; journal and Tier 1 GC roots preserved; `reserved_tag` stays locked against a second `loom sync --name <tag>` until `loom recover --ack-manual <op-uuid>` is executed |
+| **Catalog wipe after commit** | Delete `catalog.sqlite` mid-sync (named or unnamed) or after finalization of a `--name <tag>` Tier 1 pin | Catalog rebuilds snapshot from `snapshots/<id>.meta` + chunks (RFC 0002); `loom checkout <snapshot_id>` reproduces `<dir>` bit-for-bit |
 
 ## Drawbacks
 
@@ -767,17 +965,22 @@ an automated failure-injection suite covering every row below:
    syncing a large directory of multi-chunk files (or syncing on non-CoW
    filesystems like ext4/NTFS) temporarily requires up to ~2× `<dir>`'s size on
    the target volume—and up to ~3× if `~/.loom/store` shares that volume and
-   all chunks are brand new.
+   all chunks are brand new. The pre-flight `estimated_stage_bytes + 5%` check
+   catches tight volumes early before staging begins, at the modest cost of
+   rejecting syncs when free space is razor-thin.
 2. **Latency of full verification and fsync barriers:** Streaming ingest, full
-   staging, post-stage digest verification, directory/file fsync barriers, and
+   staging, post-stage digest verification, directory/file sync barriers, and
    the final quiescence rescan make `loom sync` significantly slower than an
    unsafe in-place rewrite or hardlink pass.
-3. **Friction from strict fail-closed preconditions:** Real developer
-   directories routinely contain macOS `com.apple.quarantine` /
-   `com.apple.FinderInfo` xattrs, hardlinked package caches (e.g., `pnpm` or
-   Git object links), or restrictive file modes. Failing closed protects users
-   from silent data loss, at the cost of rejecting directories that initially
-   look ordinary.
+3. **Friction from fail-closed Class 2 & Class 3 metadata checks:** Although
+   Class 1 ambient OS bookkeeping (such as `mtime` and macOS
+   `com.apple.provenance`) is ignored automatically, real developer directories
+   still routinely carry Class 2 security-policy metadata (`com.apple.quarantine`,
+   `Zone.Identifier`), Class 3 desktop-shell metadata (`com.apple.FinderInfo`),
+   hardlinked package caches (e.g., `pnpm` or Git object links), or restrictive
+   file modes. Failing closed protects users from silent trust-boundary or data
+   loss, at the cost of requiring explicit `--allow-lossy-metadata` (for
+   Classes 2–3) or rejecting structural incompatibilities.
 4. **Brief visibility gap on non-exchange platforms:** Windows and POSIX
    filesystems lacking `RENAME_EXCHANGE` / `RENAME_SWAP` briefly expose
    `ENOENT` at `<dir>` between the two renames.
@@ -845,7 +1048,37 @@ into one ACID transaction. Any crash between a rename syscall and the journal
 update leaves `phase` stale; blindly acting on a stale phase could delete a
 restored original or overwrite user-created directories.
 
-### Alternative 6: Do Nothing (Ship Only `loom ingest` + `loom checkout`)
+### Alternative 6: Blanket xattr Rejection vs. Silent Metadata Stripping
+
+**Steelman:** Rejecting *all* extended attributes unconditionally is simpler to
+implement and audit, while silently stripping all non-canonical metadata makes
+`loom sync` feel frictionless on macOS and Windows downloads.
+
+**Why rejected:** Modern macOS attaches kernel-synthesized non-removable
+attributes (`com.apple.provenance`, `com.apple.macl`) to ordinary files, making
+blanket xattr rejection unworkable in practice. Conversely, silently stripping
+security-policy metadata (`com.apple.quarantine`, `Zone.Identifier`,
+`security.capability`, ACLs) or user payload streams (`user.*`,
+`com.apple.ResourceFork`) violates user trust and can destroy real data. The
+tentative three-class boundary grounded in
+`ax:logical-identity-over-physical-layout`—paired with explicit, logged
+`--allow-lossy-metadata`—preserves safety by default without breaking on
+ambient OS bookkeeping.
+
+### Alternative 7: Per-Staged-File `F_FULLFSYNC` on macOS
+
+**Steelman:** Calling `fcntl(fd, F_FULLFSYNC)` on every staged file in
+`.loom-stage-<op-uuid>` eliminates any distinction between file-level flushes
+and directory barriers on APFS.
+
+**Why rejected:** On APFS, every `F_FULLFSYNC` forces a full drive write-cache
+flush. Across a 10,000-file toolchain or SDK tree, per-file `F_FULLFSYNC`
+introduces multi-second to tens-of-seconds stalls while providing no stronger
+pre-swap ordering than calling `fsync(2)` on staged files/directories followed
+by a single `F_FULLFSYNC` barrier on `parent_fd` before executing the swap
+(alongside `F_FULLFSYNC` on `.meta` exports, journals, and SQLite WAL commits).
+
+### Alternative 8: Do Nothing (Ship Only `loom ingest` + `loom checkout`)
 
 **Steelman:** Removing `loom sync` from the MAP eliminates the single most
 dangerous command in the tool and keeps every operation strictly non-destructive.
@@ -880,40 +1113,6 @@ under fault injection.
 
 ## Unresolved Questions
 
-### Before Stage 2 (Load-Bearing Owner Decisions)
-
-- **Strict xattr rejection vs. `--allow-lossy-metadata` opt-in:** On macOS,
-  downloaded and Finder-inspected directories routinely carry
-  `com.apple.quarantine`, `com.apple.FinderInfo`, or `com.apple.provenance`.
-  Should v1 `loom sync` reject *all* xattrs unconditionally, or accept an
-  explicit `--allow-lossy-metadata` flag (or an opt-in allowlist of known-benign
-  xattrs) that logs every dropped attribute before proceeding?
-- **Pre-staging free-space guardrails:** Syncing a large multi-chunk directory
-  on a non-CoW volume can temporarily double volume usage. Should `loom sync`
-  query available volume space (`statvfs` / `GetDiskFreeSpaceExW`) before
-  staging and fail fast when free space is below a safety margin (e.g.,
-  `estimated_stage_bytes + 5%`), or rely purely on `ENOSPC` detection and
-  rollback?
-- **macOS `F_FULLFSYNC` and Windows power-loss boundary:** Calling
-  `F_FULLFSYNC` on every staged file in a 10,000-file tree on APFS is
-  prohibitively slow, whereas calling `F_FULLFSYNC` only at the durability
-  barriers (`.meta` export, journal writes, SQLite commits, and pre-swap parent
-  barrier) is fast and orders barriers cleanly. Confirm the exact barrier-only
-  vs. per-file policy and the exact power-loss guarantee documented per
-  filesystem (`APFS`, `ext4`, `Btrfs`, `NTFS`, `ReFS`).
-- **Tag reservation semantics under State 4 (Ambiguous):** When a sync aborts
-  cleanly (State 1 or 2), releasing `reserved_tag` lets the user retry
-  `--name v1` immediately. When recovery hits State 4 (Ambiguous), should
-  `reserved_tag` remain locked until the ambiguous journal is explicitly
-  resolved so a second `loom sync --name v1` cannot silently hijack the tag?
-- **Manual resolution UX for State 4 (Ambiguous):** Once a user inspects an
-  ambiguous state and manually resolves `<dir>` and any sibling directories,
-  what exact command clears the journal and releases its GC pin (e.g.,
-  `loom recover --ack-manual <op-uuid>` with a confirmation prompt or
-  `--force`)? Also confirm whether automatic startup recovery for States 1–3
-  should always print a concise notice to `stderr` or stay quiet unless
-  `--verbose`.
-
 ### During Stage 2 (Implementation Details)
 
 - **Windows transient-lock retry parameters:** Exact retry count and backoff
@@ -925,12 +1124,20 @@ under fault injection.
   be included in `DirIdentity` to further reduce theoretical inode-reuse risk.
 - **Cloned-file verification fast path:** Whether single-chunk files cloned via
   `BlobStore::try_clone_into` always re-hash the staged clone before swap or
-  may rely on `BlobStore`'s write-time verification plus metadata verification
-  when `try_clone_into` succeeds.
+  may rely on `BlobStore`'s write-time `put_if_absent` verification plus
+  read-only blob permissions and metadata checks (aligning with RFC 0002's
+  default CoW checkout stance).
 
 ### In Stage 3 (Real-Use Observation)
 
-- **Quiescence false-positive rate in daily developer use:** How often
+- **Three-class host metadata boundary validation:** Validate in Stage 3
+  dogfooding whether the tentative three-class split (Section 3)—in particular
+  keeping `com.apple.FinderInfo` in Class 3, `com.apple.quarantine` /
+  `Zone.Identifier` in Class 2, and Class 1 scoped to `com.apple.provenance` /
+  `com.apple.macl`—causes excessive false-positive rejections on real macOS,
+  Linux, and Windows developer trees or requires adding newly observed
+  kernel-synthesized OS xattrs to Class 1.
+- **Quiescence false-positive rate in daily developer use:** Observe how often
   background OS services (macOS Spotlight/`.DS_Store`, Windows Search/Defender)
   trigger quiescence aborts on real project directories, and whether a future
   ignore/exclude filter is needed.

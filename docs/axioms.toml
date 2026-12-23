@@ -24,8 +24,8 @@ rationale = "Hardlinks share inodes, permissions, and xattrs across projects and
 id = "explicit-durability-boundaries"
 scope = "project"
 status = "active"
-statement = "Reconstructible recipe caches are budget-evictable; locally ingested or synced snapshots are durable user state that quotas never silently evict."
-rationale = "A pinned remote archive can be deterministically rebuilt from its lockfile, whereas a local directory snapshot may exist nowhere else. Conflating cache eviction with local durability causes data loss."
+statement = "Explicit pins (including named snapshots) never auto-evict; artifacts referenced by live project lockfiles stay alive while referenced; only unreferenced caches and unnamed local snapshots are budget-evictable."
+rationale = "Three-tier retention lets Loom stay bounded automatically without deleting explicitly pinned offline artifacts, breaking active projects with live loom.lock files, or silently losing named local snapshots."
 
 [[axiom]]
 id = "optional-acceleration"

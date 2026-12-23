@@ -138,27 +138,34 @@ and materialize any subtree directly:
 
 ```sh
 loom checkout llvm-19.1.1:/bin ./local-bin
+# Equivalent shorthand (leading `/` is optional):
+loom checkout llvm-19.1.1:bin ./local-bin
 ```
 
-To satisfy this checkout, Loom loads the root `Tree` for `llvm-19.1.1`, finds
-the `"bin"` entry in sorted order, loads `tree_bin_19_1_1`, and materializes
-`cc` and `clang`. The `Tree` objects for `include/`, `lib/`, and `share/` are
-never fetched, decoded, or walked.
+Local tag and pin names forbid `:` so `<ref>[:<subpath>]` always splits
+unambiguously on the first `:`. To satisfy this checkout, Loom loads the root
+`Tree` for `llvm-19.1.1`, finds the `"bin"` entry in sorted order, loads
+`tree_bin_19_1_1`, and materializes `cc` and `clang`. The `Tree` objects for
+`include/`, `lib/`, and `share/` are never fetched, decoded, or walked.
 
 Subtree projection also illustrates why symlink safety is evaluated relative to
-the projected root. In the example above, `bin/cc -> clang` stays inside
-`./local-bin`, so the subtree checkout succeeds. If instead `bin/cc` pointed to
-`../lib/clang/bin/clang`, that symlink would stay within the full toolchain
-root when checking out `llvm-19.1.1`, yet escape `./local-bin` when checking
-out `llvm-19.1.1:/bin`. Loom therefore enforces root-escape checks against the
-actual root being projected and fails closed rather than creating an escaping
-link.
+the projected root. Canonical wire symlink targets use POSIX `/` separators
+exclusively (forbidding `\` on the wire), and Loom performs a purely lexical
+root-escape check paired with [RFC 0002](0002-local-store-and-materialization.md)'s
+no-follow checkout guarantee. In the example above, `bin/cc -> clang` stays
+inside `./local-bin`, so the subtree checkout succeeds. If instead `bin/cc`
+pointed to `../lib/clang/bin/clang`, that symlink would stay within the full
+toolchain root when checking out `llvm-19.1.1`, yet escape `./local-bin` when
+checking out `llvm-19.1.1:/bin`. Loom therefore enforces lexical root-escape
+checks against the actual root being projected and fails closed rather than
+creating an escaping link.
 
 ### Layer 2: Separate `ChunkMap` Objects (Physical Reconstruction)
 
 When Loom needs the bytes of `bin/clang`, it looks up a `ChunkMap` object
 (`kind = 2`) for `file_digest_clang_0` under the active chunking profile
-(`profile_id = 1`, FastCDC v2020):
+(`profile_id = 1`, FastCDC v2020, backed by Loom's append-only profile
+registry):
 
 ```text
 ChunkMap (map_digest_clang_0)
@@ -179,13 +186,15 @@ FastCDC resynchronizes after localized binary edits, most `(length,
 chunk_digest)` entries in `map_digest_clang_1` reference the exact same raw
 chunks already stored for `19.1.0`.
 
-Now suppose that a year later Loom adds `profile_id = 2`, an ELF-section-aware
-chunker that cuts cleanly on binary section headers for even better cross-build
-deduplication. Rechunking `llvm-19.1.1`'s `bin/clang` produces a new `ChunkMap`
-with a new `map_digest` and new chunks—**yet `file_digest_clang_1` does not
-change by a single bit**. Consequently, `tree_bin_19_1_1` and the root
-`tree_digest_19_1_1` remain identical. Every existing `loom.lock` continues to
-verify without modification.
+Now suppose that a year later Loom registers `profile_id = 2`, an
+ELF-section-aware chunker that cuts cleanly on binary section headers for even
+better cross-build deduplication. Because `ChunkMap` stores a compact
+`profile_id: u32` rather than a FastCDC-specific parameter tuple, adding a
+non-FastCDC chunker requires no wire union. Rechunking `llvm-19.1.1`'s
+`bin/clang` produces a new `ChunkMap` with a new `map_digest` and new chunks—
+**yet `file_digest_clang_1` does not change by a single bit**. Consequently,
+`tree_bin_19_1_1` and the root `tree_digest_19_1_1` remain identical. Every
+existing `loom.lock` continues to verify without modification.
 
 To keep local verification and garbage collection unambiguous when multiple
 profiles coexist for the same file, Loom distinguishes two roles for a
@@ -194,12 +203,15 @@ profiles coexist for the same file, Loom distinguishes two roles for a
 - **`(file_digest, profile_id)` is a lookup key** used during ingest or cache
   queries to find an existing chunking of a file under a chosen profile.
 - **`map_digest = BLAKE3(framed_bytes)` is the content-addressed digest** of a
-  specific `ChunkMap` object. Durable local snapshots (defined in
-  [RFC 0002](0002-local-store-and-materialization.md)) pin exact `map_digest`
-  selections per file so GC ([RFC 0004](0004-declarative-recipes-and-retention.md))
-  always walks a single unambiguous chunk set for every retained snapshot.
+  specific `ChunkMap` object. Local snapshot records (defined in
+  [RFC 0002](0002-local-store-and-materialization.md))—and the independent
+  checksummed `snapshots/<id>.meta` disaster-recovery exports written for
+  Tier 1 explicit pins (`loom pin` / `--name`)—pin exact `map_digest`
+  selections per file so three-tier GC
+  ([RFC 0004](0004-declarative-recipes-and-retention.md)) always walks a single
+  unambiguous chunk set for every retained root.
 
-### Portable Metadata and No Silent Normalization
+### Portable Metadata, No Silent Normalization, and Platform Compatibility
 
 To uphold `ax:portability-and-reality-first`, `Tree` v1 captures only the
 metadata that has consistent, lossless semantics across Linux, macOS, and
@@ -208,22 +220,51 @@ executable bit, file size, and whole-file BLAKE3 digest. It intentionally
 excludes `mtime`, `uid`/`gid`, inode identity, ACLs, and extended attributes.
 Likewise, Loom never silently rewrites filenames—it neither folds ASCII case
 nor converts between Unicode NFC and NFD. Names are hashed as exact UTF-8 byte
-sequences, and target-volume collisions or OS-forbidden names fail closed
-with clear diagnostics rather than silently mangling a tree.
+sequences.
+
+Because real cross-platform teams often need to cache Linux OCI layers or
+cross-compilation sysroots on macOS and Windows laptops *without* sacrificing
+early authoring checks for cross-platform recipes, Loom adopts a
+Bundler/Cargo-style three-stage platform compatibility split:
+
+1. **Storage validity (`Tree` Tier A):** Any valid UTF-8 POSIX-style tree is
+   universally storable in `~/.loom/store` on any OS because chunks are named
+   by BLAKE3 hex and directory entries live inside SQLite rather than host
+   filesystem paths.
+2. **Declared target compatibility (`loom lock`, [RFC 0004](0004-declarative-recipes-and-retention.md)):**
+   Recipes in `loom.toml` declare `platforms = ["linux", "macos", "windows"]`
+   (defaulting to all three if omitted). `loom lock` computes Tier B
+   portability facts (Windows reserved names/characters, case collisions,
+   NFC/NFD collisions) over every `Tree` entry, fails fast during authoring if
+   the artifact violates its declared platforms, and records those portability
+   facts in `loom.lock`.
+3. **Target-volume projection (`loom checkout`, [RFC 0002](0002-local-store-and-materialization.md)):**
+   Before writing a single file, `loom checkout` checks the requested subtree
+   fail-closed against the actual destination filesystem—honoring case-sensitive
+   APFS or NTFS per-directory case sensitivity where available, and allowing
+   clean subtrees like `linux-sdk:/usr/bin` to materialize on macOS or Windows
+   even if another directory in the same root is Linux-only.
 
 ### Boundary with Sibling RFCs
 
 RFC 0001 owns only the canonical wire grammar, digest definitions, object
-invariants, `ChunkProfile` pinning contract, and portable metadata/path rules:
+invariants, `ChunkProfile` registry and pinning contract, and portable
+metadata/path rules:
 
 - **[RFC 0002](0002-local-store-and-materialization.md)** owns `~/.loom/store/v1/`
-  on-disk storage, the `BlobStore` trait, the SQLite catalog and `.meta`
-  rebuild exports, CoW/streaming checkout, and the benchmark gate that picks
-  the final `(min, avg, max)` bounds for `profile_id = 1`.
+  on-disk storage, the `BlobStore` trait, the SQLite catalog and Tier 1
+  `snapshots/<id>.meta` rebuild exports, CoW/streaming `loom checkout` (with
+  fail-closed target-volume Tier B checks and no-follow symlink creation), and
+  the benchmark gate that picks the final `(min, avg, max)` bounds for
+  `profile_id = 1`.
 - **[RFC 0003](0003-sync-and-crash-recovery.md)** owns `loom sync` quiescence,
-  sibling staging, journaled directory swap, and crash recovery.
+  three-class host metadata handling, sibling staging, journaled directory swap,
+  and crash recovery.
 - **[RFC 0004](0004-declarative-recipes-and-retention.md)** owns `loom.toml` /
-  `loom.lock`, HTTP/TAR/ZIP acquisition adapters, and two-tier retention GC.
+  `loom.lock` (including declared `platforms` checks and recorded Tier B
+  portability facts), HTTP/TAR/ZIP acquisition adapters, and three-tier
+  retention GC (Tier 1 explicit pins and named snapshots via `loom pin` /
+  `loom unpin`, Tier 2 live `loom.lock` roots, Tier 3 budget-evictable caches).
 
 ## Reference-Level Explanation
 
@@ -318,14 +359,22 @@ When displayed in CLI output, lockfiles, or diagnostics, digests are encoded as
 Artifact references support optional subtree addressing in the form
 `<ref>[:<subpath>]`:
 
-- `<ref>` resolves to a root `TreeDigest` (via a local tag, snapshot ID, or
-  explicit digest per RFC 0002/0004).
-- When `:<subpath>` is omitted, or resolves to the root directory, the target is
-  the root `Tree` itself.
-- When `:<subpath>` is present, `<subpath>` is split on `/` into path segments.
-  Every segment MUST obey Tier A entry-name rules (non-empty, not `.`, not `..`,
-  no `\`, no NUL, valid UTF-8). Empty interior segments (such as `bin//clang`)
-  are rejected rather than silently collapsed.
+- `<ref>` resolves to a root `TreeDigest` via a local pin/tag name (`loom pin`
+  or `--name`), a snapshot or tree digest, or an artifact name from the current
+  project's `loom.lock` (per [RFC 0002](0002-local-store-and-materialization.md)
+  and [RFC 0004](0004-declarative-recipes-and-retention.md)).
+- Tag and pin names MUST NOT contain `:` (just as 64-hex digests and
+  `loom.toml` artifact names do not), so `<ref>[:<subpath>]` always splits
+  unambiguously on the first `:`.
+- When `:<subpath>` is omitted, or when `<subpath>` is `/`, the target is the
+  root `Tree` itself.
+- Otherwise, an optional single leading `/` is stripped so `ref:/subpath` and
+  `ref:subpath` parse identically (for example, `llvm-19.1.1:/bin` and
+  `llvm-19.1.1:bin` both resolve to `["bin"]`). The remaining string is split
+  on `/` into path segments. Every segment MUST obey Tier A entry-name rules
+  (non-empty, not `.`, not `..`, no `\`, no NUL, valid UTF-8), rejecting empty
+  segments such as `//bin`, `bin//clang`, or trailing slashes rather than
+  silently collapsing them.
 
 ### 3. `Tree` Object (`kind = 1`)
 
@@ -464,10 +513,13 @@ ChunkEntry :=
   single `file_digest` may simultaneously have multiple valid `ChunkMap` objects
   in a store (for example, under `profile_id = 1` and a future `profile_id = 2`,
   or imported from peers using different profiles). Therefore:
-  - Durable local snapshots ([RFC 0002](0002-local-store-and-materialization.md))
-    and their `.meta` exports pin the exact `map_digest` selected for each file
-    in the snapshot, giving GC ([RFC 0004](0004-declarative-recipes-and-retention.md))
-    an unambiguous reachability graph:
+  - Local snapshot records ([RFC 0002](0002-local-store-and-materialization.md))—
+    and the independent checksummed `snapshots/<id>.meta` exports written for
+    every Tier 1 explicit pin or named snapshot (`loom pin` / `--name`)—pin the
+    exact `map_digest` selected for each file, giving three-tier GC
+    ([RFC 0004](0004-declarative-recipes-and-retention.md)) an unambiguous
+    reachability graph across Tier 1 explicit pins, Tier 2 live `loom.lock`
+    roots, and Tier 3 budget-evictable caches:
     `root -> Tree -> ... -> File(file_digest) + pinned map_digest -> ChunkMap -> chunk_digest`s.
   - Declarative lockfiles (`loom.lock`, [RFC 0004](0004-declarative-recipes-and-retention.md))
     pin only `tree_digest`—never `map_digest` or `profile_id`—so any machine can
@@ -491,7 +543,17 @@ concatenated chunks cryptographically match `file_digest`; `profile_id` governs
 deterministic chunk generation at ingest so independent producers converge on
 identical chunks and `map_digest`s.
 
-### 5. `ChunkProfile` Pinning Semantics
+### 5. `ChunkProfile` Registry and Pinning Semantics
+
+`ChunkMap` identifies its chunking profile with a compact 4-byte
+`profile_id: u32` backed by an **append-only profile registry** frozen in code
+and canon (rather than embedding a FastCDC-specific parameter tuple on the
+wire). `profile_id = 0` is reserved; `profile_id = 1` is assigned to the
+FastCDC v2020 baseline; future profiles—including non-FastCDC format-aware
+chunkers whose parameters do not fit a `(min, avg, max)` tuple—receive
+monotonically allocated identifiers (`>= 2`) without changing `ChunkMap`'s wire
+grammar. Once a `profile_id` is frozen, its algorithm and parameters MUST NEVER
+change; any parameter change receives a new `profile_id`.
 
 Although logical artifact identity (`Tree`) is completely independent of
 chunking, cross-machine chunk deduplication and deterministic `map_digest`
@@ -518,8 +580,7 @@ A registered FastCDC `ChunkProfile` MUST pin all of the following parameters:
      `profile_id = 1` is permanently frozen only after Phase 3 benchmarks
      compare `64/256/1024`, `128/512/2048`, and `256/1024/4096` KiB across
      real toolchains, dependency upgrades, incremental builds, and shifted
-     large binaries. Once frozen, a `profile_id`'s parameters MUST NEVER change;
-     any new parameter set receives a new `profile_id`.
+     large binaries.
 6. **Single-chunk equivalence invariant:** Because FastCDC `v2020` never emits a
    cut before `min_size`, any file with `0 < size <= min_size` mathematically
    produces exactly one chunk spanning `[0..size)`. Bypassing `StreamCDC`'s
@@ -552,7 +613,7 @@ A registered FastCDC `ChunkProfile` MUST pin all of the following parameters:
 | `uid` / `gid` / usernames / Windows SIDs | **Excluded** | Host-local identity; rootless portability |
 | Fine-grained mode bits (`0o777` beyond `+x`, `setuid`/`setgid`/`sticky`) | **Excluded** | Non-portable across Windows and umask conventions |
 | Inode numbers (`st_ino`), `st_dev`, hardlink groups (`nlink > 1`) | **Excluded** | Violates `ax:independence-over-aliasing` and host independence |
-| POSIX / NTFS ACLs, `xattr`s, macOS FinderInfo / resource forks, NTFS ADS | **Excluded** | Host-specific and opaque; rejected on `loom sync` ([RFC 0003](0003-sync-and-crash-recovery.md)) |
+| POSIX / NTFS ACLs, `xattr`s, macOS FinderInfo / resource forks, NTFS ADS | **Excluded** | Host-specific and opaque; Class 2/3 metadata fails closed by default on `loom sync` while Class 1 kernel bookkeeping xattrs are ignored ([RFC 0003](0003-sync-and-crash-recovery.md)) |
 | FIFOs, sockets, block/char devices, non-symlink reparse points | **Excluded** | Non-portable special files; rejected fail-closed |
 
 On Unix ingest, a regular file's `executable` bit is `1` if the file is
@@ -561,13 +622,15 @@ executable (`mode & 0o100 != 0` vs. `mode & 0o111 != 0` settled in Stage 2;
 materialize as ordinary user-writable files with `0o755` (for `executable = 1`)
 or `0o644` (for `executable = 0`), subject to process umask (per RFC 0002).
 
-#### Two-Tier Entry Name Validation
+#### Platform Compatibility Split: Tier A Storage Validity and Tier B Portability Checks
 
-Loom separates **universal wire validity** from **target-volume projection
-constraints** and **never silently normalizes** filenames (no case folding, no
-NFC/NFD rewriting, no stripping trailing spaces or dots):
+Loom **never silently normalizes** filenames (no case folding, no NFC/NFD
+rewriting, no stripping trailing spaces or dots). Instead, it follows a
+Bundler/Cargo-style three-stage platform compatibility split built on two
+well-defined rule tiers:
 
-**Tier A — Universal Wire Invariants (enforced on every decode and ingest):**
+**1. Storage Validity — Tier A Universal Wire Invariants (enforced on every
+decode and ingest on any OS):**
 Every `TreeEntry.name` MUST satisfy:
 
 1. Non-empty (`name.len() > 0`).
@@ -577,10 +640,15 @@ Every `TreeEntry.name` MUST satisfy:
 5. Strictly greater in raw UTF-8 byte order than the preceding sibling entry
    (forbidding duplicates).
 
-**Tier B — Target-Volume Projection Constraints (enforced fail-closed before
-writing to target on checkout in [RFC 0002](0002-local-store-and-materialization.md)):**
-A tree that is universally valid at Tier A may still be unrepresentable on a
-specific destination OS or volume:
+Any `Tree` satisfying Tier A is universally storable in `~/.loom/store` on
+Linux, macOS, and Windows alike—because chunks are addressed by BLAKE3 hex and
+directory entries live inside SQLite rather than as host filenames. This lets
+macOS and Windows developers cache, inspect, and forward Linux OCI layers or
+cross-compilation sysroots without artificial ingest failures.
+
+**Tier B Portability Facts (computed deterministically over `Tree` entries):**
+A tree that is universally valid at Tier A may carry filenames that cannot be
+projected onto every OS or filesystem volume:
 
 - **Windows reserved device names:** Case-insensitive matches for `CON`, `PRN`,
   `AUX`, `NUL`, `COM1`–`COM9`, and `LPT1`–`LPT9`, whether bare or followed by
@@ -589,49 +657,68 @@ specific destination OS or volume:
   `|`, `?`, `*`, ASCII control characters `0x00..=0x1F`, or names ending with
   an ASCII space (`' '`) or period (`'.'`).
 - **Case-insensitive sibling collisions:** Distinct UTF-8 names in the same
-  `Tree` that collide under the target volume's case folding (e.g., `Makefile`
-  and `makefile` on default APFS, NTFS, or ReFS).
+  `Tree` that collide under ASCII/Unicode case folding (e.g., `Makefile` and
+  `makefile` on default APFS, NTFS, or ReFS).
 - **Unicode normalization collisions:** Distinct UTF-8 byte sequences in the
   same `Tree` that collide under filesystem Unicode normalization (e.g., NFC
   `caf\u{00E9}` vs. NFD `cafe\u{0301}` on macOS APFS/HFS+).
 
-Before mutating any target directory during checkout, Loom validates the
-requested subtree against the target volume's Tier B rules and fails closed
-with a diagnostic naming the exact conflicting paths. Whether Tier B rules
-should also be rejected eagerly during portable v1 ingest is an explicit Stage
-1→2 question tracked in `Unresolved Questions`.
+Loom enforces Tier B facts at two distinct lifecycle checkpoints rather than
+blocking storage:
+
+**2. Declared Target Compatibility (`loom lock`, [RFC 0004](0004-declarative-recipes-and-retention.md)):**
+Recipes in `loom.toml` support `platforms = ["linux", "macos", "windows"]`
+(defaulting to all three when omitted). During `loom lock`, Loom computes Tier
+B portability facts across every `Tree` entry, fails fast during recipe
+authoring if the artifact violates any declared platform, and records the
+computed portability facts in `loom.lock`.
+
+**3. Target-Volume Projection (`loom checkout`, [RFC 0002](0002-local-store-and-materialization.md)):**
+Before mutating any target directory during `loom checkout`, Loom validates the
+requested subtree fail-closed against the *actual* destination filesystem and
+volume—honoring case-sensitive APFS volumes or NTFS per-directory case
+sensitivity where present, and permitting clean subtrees (such as
+`linux-sdk:/usr/bin`) to check out on macOS or Windows even when an untouched
+sibling directory in the full root contains platform-incompatible names.
 
 #### Symlink Invariants
 
 Because a single `Tree` object can appear at different depths—or be checked out
-directly as a subtree root via `<ref>:/subpath`—symlink validation has two
+directly as a subtree root via `<ref>[:<subpath>]`—symlink validation has two
 distinct layers:
 
 1. **Wire-level (context-free, enforced on every `Tree` decode):**
    - `target` MUST be non-empty and valid UTF-8.
    - `target` MUST NOT contain NUL (`0x00`).
-   - `target` MUST be a relative path: it MUST NOT start with `'/'`, MUST NOT
-     start with `'\\'`, and MUST NOT start with a Windows drive designator
-     (ASCII letter followed by `':'`, e.g., `C:foo` or `C:/foo`) or UNC/device
-     prefix.
-2. **Root-relative escape check (context-sensitive, enforced at ingest and at
-   projection relative to the projected root):**
+   - `target` MUST use POSIX `'/'` separators exclusively and MUST NOT contain
+     `'\\'` (`0x5C`) anywhere on the wire (Windows checkouts translate `'/'` to
+     `'\\'` at projection time if symlink creation is supported on the target
+     volume).
+   - `target` MUST be a relative path: it MUST NOT start with `'/'`, and MUST
+     NOT start with a Windows drive designator (ASCII letter followed by `':'`,
+     e.g., `C:foo` or `C:/foo`).
+2. **Root-relative lexical escape check (context-sensitive, enforced at ingest
+   and at projection relative to the projected root):**
    - Starting from the symlink's parent directory depth `d >= 0` relative to the
      root being ingested or checked out (e.g., `d = 0` for a symlink at the
-     root, `d = 1` for `bin/cc`), walk the `'/'`-separated components of
-     `target`:
-     - Ignore empty or `"."` components (or reject redundant components if
-       strict syntax is adopted in Stage 2).
+     root, `d = 1` for `bin/cc`), perform a **purely lexical** walk over the
+     `'/'`-separated components of `target`:
+     - Ignore empty or `"."` components during depth accounting (preserving
+       real-world relative targets such as `./clang` without silent rewriting).
      - For `".."`, decrement `depth`; if `depth < 0` at **any** step, reject
        immediately as a root escape.
      - For any ordinary path component, increment `depth`.
-   - Note that checking `depth < 0` at every intermediate step (not only at the
-     final component) blocks links like `../../<checkout-dir-name>/foo` that
-     briefly escape above the root and re-enter.
-   - Relative symlinks that stay within `depth >= 0` are permitted even if
-     their target path does not currently exist in the tree (e.g., a symlink to
-     a build-generated sibling), because [RFC 0002](0002-local-store-and-materialization.md)
-     never follows symlinks when writing materialized files.
+   - Checking `depth < 0` at every intermediate step (not only at the final
+     component) blocks links like `../../<checkout-dir-name>/foo` that briefly
+     escape above the root and re-enter.
+   - Because this check is purely lexical, it pairs with
+     [RFC 0002](0002-local-store-and-materialization.md)'s strict no-follow
+     checkout invariant: Loom creates symlinks without traversing intermediate
+     symlinks when materializing directories or files, preventing symlink
+     chaining from redirecting writes outside the checkout root. Relative
+     symlinks that stay within `depth >= 0` are permitted even if their target
+     path does not currently exist in the tree (e.g., a symlink to a
+     build-generated sibling).
 
 ### 7. Decode Error Taxonomy
 
@@ -676,7 +763,7 @@ without changing a single byte of v1 `Tree` encoding or identity.
    garbage collection which `ChunkMap`s (and therefore which chunks) belong to
    a snapshot when multiple profiles coexist. [RFC 0002](0002-local-store-and-materialization.md)
    must persist pinned `map_digest` selections per snapshot in the SQLite
-   catalog and `snapshots/<id>.meta` exports.
+   catalog and in Tier 1 `snapshots/<id>.meta` disaster-recovery exports.
 2. **Double hashing on multi-chunk files.** Computing both `file_digest` and
    per-chunk `chunk_digest`s hashes every byte of a multi-chunk file twice
    (once in the whole-file hasher and once per chunk). BLAKE3's SIMD throughput
@@ -687,16 +774,17 @@ without changing a single byte of v1 `Tree` encoding or identity.
    fine-grained Unix modes, ACLs, xattrs, and hardlink identity means `Tree` v1
    is unsuitable for verbatim OS backups or lossless OCI layer mirroring;
    [RFC 0003](0003-sync-and-crash-recovery.md) must reject live directories
-   carrying unsupported metadata unless explicitly opted out, and OCI layers
-   require a future object kind.
+   carrying Class 2/Class 3 unsupported metadata unless explicitly opted out,
+   and OCI layers require a future object kind.
 4. **Hand-written codec maintenance.** Owning a custom binary format requires
    writing and fuzzing a dedicated encoder/decoder (~100 lines of Rust) and
    maintaining cross-platform golden byte vectors instead of deriving `serde`.
 5. **Strict failure on hostile filenames.** Refusing to silently normalize
    Unicode or rewrite Windows-reserved names prioritizes integrity and
-   determinism over "best-effort" extraction, meaning some messy legacy
-   archives will fail closed until projected onto a compatible volume or
-   cleaned up upstream.
+   determinism over "best-effort" extraction: while any valid UTF-8 tree stores
+   cleanly at Tier A, messy legacy archives fail fast under `loom lock` for
+   incompatible declared `platforms` and fail closed on `loom checkout` unless
+   projected as a clean subtree or onto a compatible volume.
 
 ## Rationale and Alternatives
 
@@ -765,6 +853,71 @@ Loom onto its first chunker forever. Decoupling `Tree` (`file_digest`) from
 `ChunkMap` (`map_digest`) keeps logical identity permanent while isolating
 chunking choices to local snapshots and physical storage.
 
+### `profile_id: u32` Registry vs. Self-Describing FastCDC Parameter Tuple
+
+A plausible alternative to `profile_id: u32` is embedding a self-describing
+22-byte FastCDC parameter tuple `(algorithm: u8, norm_level: u8, seed: u64,
+min: u32, avg: u32, max: u32)` directly inside `ChunkMap`. That eliminates
+out-of-band registry lookup when comparing two FastCDC variants.
+
+We settled on a compact 4-byte `profile_id: u32` backed by an append-only
+profile registry for three reasons:
+
+1. **No wire union for non-FastCDC chunkers.** Future format-aware chunkers
+   (ELF/Mach-O/PE section chunkers, archive-aware chunkers, or database page
+   chunkers) do not share FastCDC's `(norm_level, seed, min, avg, max)` tuple.
+   Encoding FastCDC parameters inline would force a tagged wire union inside
+   `ChunkMap` the moment the second chunker family arrives.
+2. **Reconstruction never needs the chunker.** Verifying or checking out a
+   `ChunkMap` checks chunk lengths, chunk digests, and whole-file `file_digest`
+   directly; it never re-runs the chunking algorithm, so out-of-band registry
+   entries impose zero coupling on readers.
+3. **Wire compactness.** Saving 22 bytes per `ChunkMap` avoids unnecessary
+   metadata overhead across stores holding hundreds of thousands of small files.
+
+### Bundler/Cargo-Style Platform Compatibility Split vs. Eager Ingest-Time Rejection
+
+Two simpler alternatives were considered for Tier B filename portability
+(Windows reserved names, forbidden characters, case collisions, NFC/NFD
+collisions):
+
+- **Eager ingest-time rejection (rejected):** Rejecting Tier B violations
+  whenever any `Tree` is created would guarantee that every stored `Tree` can
+  check out anywhere, but it would make Loom unusable on macOS and Windows for
+  real Linux OCI layers, Linux kernel headers, and cross-compilation sysroots
+  that legitimately contain case-colliding siblings or files like `aux.c`.
+- **Checkout-only enforcement (insufficient alone):** Checking Tier B only
+  during `loom checkout` preserves universal storage, but lets a Linux author
+  publish a cross-platform `loom.toml` recipe whose lockfile breaks Windows or
+  macOS teammates only when they finally run `loom checkout`.
+
+Separating **storage validity** (Tier A UTF-8 `Tree` universally storable on
+any OS), **declared target compatibility** (`loom lock` validating Tier B facts
+against `platforms` in `loom.toml` and recording portability facts in
+`loom.lock`), and **target-volume projection** (`loom checkout` checking the
+actual destination filesystem fail-closed, including clean subtree checkouts
+like `linux-sdk:/usr/bin`) solves both problems simultaneously—mirroring how
+Bundler and Cargo record platform constraints in lockfiles without blocking
+cross-platform resolution.
+
+### POSIX `'/'` Wire Symlinks, Lexical Escape Checks, and `<ref>[:<subpath>]` Grammar
+
+- **POSIX `'/'` separators on the wire:** Forbidding `'\\'` in canonical wire
+  symlink targets eliminates cross-platform ambiguity without silently
+  rewriting targets on Unix; Windows checkouts translate `'/'` to `'\\'` at
+  projection time if symlink creation is supported.
+- **Purely lexical escape checking + no-follow checkout:** Checking root escape
+  lexically over `'/'`-separated target components works identically for full
+  roots and arbitrary `<ref>[:<subpath>]` projections without requiring full
+  graph resolution of sibling targets. Pairing it with
+  [RFC 0002](0002-local-store-and-materialization.md)'s no-follow checkout
+  guarantees that symlink chains cannot redirect materialized writes outside
+  the target directory.
+- **Forbidding `:` in tag/pin names:** Disallowing `:` in local tags and pin
+  names lets `<ref>[:<subpath>]` parse unambiguously on the first `:` without
+  quoting or escape sequences, while accepting both `ref:/subpath` and
+  `ref:subpath` equivalently matches user intuition from `git show` and `scp`.
+
 ### Plain `BLAKE3(framed_bytes)` vs. BLAKE3 `derive_key` Domain Separation
 
 Loom could have used BLAKE3's keyed `derive_key` mode with distinct context
@@ -821,44 +974,12 @@ alternative chunkers arrive.
 
 ### Before Stage 2 (Design Steering — Load-Bearing for Freezing v1)
 
-1. **`profile_id: u32` registry vs. self-describing parameter tuple in
-   `ChunkMap`:** Should `ChunkMap` encode a compact integer `profile_id: u32`
-   (4 bytes; accommodates future non-FastCDC chunkers such as ELF-section
-   chunkers whose parameters do not fit a single `(min, avg, max)` tuple, at
-   the cost of maintaining a frozen profile registry in code and canon), or a
-   self-describing FastCDC parameter tuple `(algorithm: u8, norm_level: u8,
-   seed: u64, min: u32, avg: u32, max: u32)` (eliminating out-of-band registry
-   lookup for FastCDC variants, at the cost of 22 extra bytes per `ChunkMap`
-   and needing a tagged union once non-FastCDC chunkers arrive)?
-   - *Tentative lean:* `profile_id: u32` backed by a small, append-only
-     registry in canon, because Phase 2/3 format-aware chunkers will not share
-     a uniform parameter tuple and `ChunkMap` verification already checks
-     payload digests directly rather than re-running the chunker.
-2. **Tier B cross-platform name policy — ingest-time vs. projection-time
-   enforcement:** Should portable `v1` ingest accept any Tier A universally
-   valid UTF-8 tree (allowing, for instance, a Linux tarball containing both
-   `Makefile` and `makefile`, or a file named `aux.c`) and enforce Tier B
-   constraints only at checkout against the actual target volume, OR reject
-   Windows-reserved names and case/NFC collisions eagerly at ingest time by
-   default so every `v1` `Tree` is guaranteed checkable-out on Linux, macOS,
-   and Windows?
-   - *Tentative lean:* Accept Tier A on ingest and enforce Tier B fail-closed
-     at projection time (with an optional `--strict-portable` check for
-     published recipes), so Linux users are not blocked from storing real Linux
-     SDKs while Windows/macOS checkouts still fail safely and noisily.
-3. **Symlink target separator and canonicalization rules:** Should `v1`
-   `Tree` symlink targets explicitly forbid `'\\'` (requiring POSIX `'/'`
-   separators on the wire, translated on Windows checkout if symlink creation
-   is supported) and reject redundant segments like `a//b` or `./a`, or allow
-   any non-NUL relative UTF-8 string that passes the root-escape check? Also
-   confirm whether the root-escape check is purely lexical over `target`
-   components (relying on [RFC 0002](0002-local-store-and-materialization.md)'s
-   no-follow checkout to prevent intermediate-symlink escapes).
-4. **Subpath reference grammar (`<ref>[:<subpath>]`):** Confirm whether
-   `<subpath>` requires a leading `'/'` (`llvm-19.1.1:/bin`), forbids a leading
-   `'/'` (`llvm-19.1.1:bin`), or accepts both equivalently—and confirm tag
-   character rules so `<ref>` never collides ambiguously with `:` or Windows
-   drive prefixes when CLI arguments are parsed.
+None remaining. The four Stage 1 wire-format design questions—`profile_id: u32`
+append-only registry encoding, the three-stage Bundler/Cargo-style platform
+compatibility split, POSIX `'/'`-only wire symlink targets with lexical
+root-escape checks, and `<ref>[:<subpath>]` parsing with `:` forbidden in
+tag/pin names—are settled and promoted into the Reference-Level Explanation and
+Rationale above.
 
 ### During Stage 2 (Implementation Details)
 
@@ -876,7 +997,8 @@ alternative chunkers arrive.
 
 - How frequently real-world developer toolchains and asset bundles trigger Tier
   B case or NFC/NFD collisions across mixed Linux/macOS/Windows teams, and
-  whether recipe authoring needs dedicated lints in `loom.toml`.
+  whether recipe authoring needs finer-grained per-subtree platform annotations
+  beyond `loom.toml`'s artifact-level `platforms` declaration.
 - Whether format-specific chunking profiles (`profile_id >= 2`, e.g., ELF,
   Mach-O, PE, or archive-aware chunkers) deliver enough deduplication gain in
   production workloads to justify maintaining multiple active profiles.
