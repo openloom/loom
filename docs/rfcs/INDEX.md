@@ -4,11 +4,11 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 0 | 0 | 0 | 0 | 0 |
+| 0 | 4 | 0 | 0 | 0 | 0 |
 
-## Ideas (Stage 0)
+## Proposals (Stage 1)
 
-- [Declarative Recipes, Archive Adapters, and Retention GC](ideas/declarative-recipes-and-retention.md)
-- [Local Chunk Store, Catalog, and Safe Materialization](ideas/local-store-and-materialization.md)
-- [In-Place Directory Sync and Crash Recovery](ideas/sync-and-crash-recovery.md)
-- [Canonical Wire Format and Per-Directory Merkle Identity](ideas/wire-format-and-merkle-identity.md)
+- [0001: Canonical Wire Format and Per-Directory Merkle Identity](0001-wire-format-and-merkle-identity.md)
+- [0002: Local Chunk Store, Catalog, and Safe Materialization](0002-local-store-and-materialization.md)
+- [0003: In-Place Directory Sync and Crash Recovery](0003-sync-and-crash-recovery.md)
+- [0004: Declarative Recipes, Archive Adapters, and Retention GC](0004-declarative-recipes-and-retention.md)
