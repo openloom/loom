@@ -1,0 +1,39 @@
+[package]
+name = "loom"
+version = "0.1.0"
+edition = "2024"
+description = "Portable, daemonless, content-addressable artifact store"
+rust-version = "1.89"
+
+[dependencies]
+anstyle = "1.0"
+blake3 = { version = "1.8", features = ["rayon"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+dirs = "7.0"
+fastcdc = "5.0"
+indicatif = { version = "0.18", features = ["rayon"] }
+libc = "0.2"
+miette = { version = "7.6", features = ["fancy"] }
+rayon = "1.12"
+reflink-copy = "0.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+ulid = "3.0"
+unicode-normalization = "0.1"
+uuid = { version = "1.30", features = ["v7", "serde"] }
+xattr = "1.7"
+
+[dev-dependencies]
+assert_cmd = "2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
