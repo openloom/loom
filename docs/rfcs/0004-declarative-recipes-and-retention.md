@@ -2,11 +2,13 @@
 stage: proposal
 axioms:
   - ax:logical-identity-over-physical-layout
-  - ax:explicit-durability-boundaries
   - ax:independence-over-aliasing
+  - ax:explicit-durability-boundaries
+  - ax:portability-and-reality-first
 requires:
   - 0001 >= accepted
   - 0002 >= accepted
+  - 0003 >= accepted
 ---
 
 # RFC 0004: Declarative Recipes, Archive Adapters, and Retention GC
@@ -325,7 +327,7 @@ tables) paired with one sibling `loom.lock` in the same directory (multi-package
 workspaces and standalone single-artifact recipe files are intentionally
 deferred to *Future Possibilities*).
 
-`loom.toml` is a UTF-8 TOML 1.0 document (parsed with the `toml` crate, `1.2.3`).
+`loom.toml` is a UTF-8 TOML 1.0 document (parsed with the `toml` crate).
 It declares one or more named artifacts using a closed, statically validated
 schema:
 
@@ -334,7 +336,7 @@ schema = 1
 
 [artifacts.<name>]
 platforms = ["linux", "macos", "windows"] # optional; defaults to all three
-source = { url = "https://..." }          # or { path = "./relative/file.tar.zst" }
+source = { url = "https://..." }          # or { path = "relative/file.tar.zst" }
 transforms = [
   { op = "unzstd" },
   { op = "untar" },
@@ -347,9 +349,12 @@ transforms = [
 
 - **`schema` (required `u32`):** Must equal `1` for this specification. Unknown
   schema versions fail closed with an upgrade diagnostic.
-- **Artifact `<name>`:** ASCII identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
-  Must not contain `:`, `/`, `\`, or whitespace so `<name>[:<subpath>]` parses
-  unambiguously on the CLI (matching RFC 0001's pin/tag naming constraint).
+- **Artifact `<name>`:** Must satisfy RFC 0001's unified identifier rules:
+  ASCII identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (forbidding
+  `:`, `/`, `\`, whitespace, and leading `-`, `.`, `_`), NOT a 64-character
+  lowercase hex string (preventing digest collision), and NOT one of the
+  reserved prefixes `blake3`, `b3`, `pin`, `lock`, or anything starting with
+  `snap_`. This ensures `<ref>[:<subpath>]` parses unambiguously on the CLI.
 - **`platforms` (optional array of strings):** Declares the target operating
   systems on which this artifact is intended to check out cleanly, using a
   Bundler/Cargo-style declared compatibility model. Allowed elements are
@@ -357,14 +362,19 @@ transforms = [
   `["linux", "macos", "windows"]`. Empty arrays, unknown platform strings, or
   duplicate entries fail closed during manifest validation.
 - **`source` (required inline table):** Exactly one source variant:
-  - `{ url = "<https-url>", sha256 = "<optional-64-hex>" }`: HTTPS URL. Plain
-    `http://` URLs are rejected by default to prevent silent downgrade or
-    in-transit tampering before lock time. An optional `sha256` field lets
-    authors transcribe an upstream release checksum directly into `loom.toml`;
-    `loom lock` verifies it during resolution.
-  - `{ path = "<relative-utf8-path>" }`: Local archive or raw file resolved
-    relative to the directory containing `loom.toml`. Useful for air-gapped
-    builds or vendored upstream archives.
+  - `{ url = "<https-url>", sha256 = "sha256:<optional-64-hex>" }`: HTTPS URL.
+    Plain `http://` URLs are rejected by default to prevent silent downgrade or
+    in-transit tampering before lock time. An optional `sha256` field (accepting
+    `"sha256:<64-lowercase-hex>"`, or bare 64-hex normalized to
+    `"sha256:<64-hex>"` in `loom.lock`) lets authors transcribe an upstream
+    release checksum directly into `loom.toml`; `loom lock` verifies it during
+    resolution.
+  - `{ path = "<project-relative-utf8-path>" }`: Local archive or raw file
+    resolved relative to the directory containing `loom.toml`, using POSIX `/`
+    separators. In v1, absolute paths and `..` components that escape outside
+    the project root are forbidden fail-closed so `loom.toml` and `loom.lock`
+    stay portable across machines. Useful for air-gapped builds or vendored
+    upstream archives.
 - **`transforms` (required array of tables):** An ordered, normalized pipeline
   transforming the acquired byte stream into a canonical RFC 0001 `Tree`. Every
   transform belongs to one of three phases, which must appear in strict phase
@@ -372,12 +382,12 @@ transforms = [
 
 | Phase | `op` | Parameters | Semantics |
 | --- | --- | --- | --- |
-| Decompress | `gunzip` | *(none)* | Streams through RFC 1952 `gzip` decoder (`flate2`). |
+| Decompress | `gunzip` | *(none)* | Streams through RFC 1952 `gzip` decoder (`flate2`, including multi-member streams). |
 | Decompress | `unzstd` | *(none)* | Streams through RFC 8878 `zstd` decoder (`zstd`). |
 | Unpack (exactly one) | `raw` | `filename: String` (required valid single RFC 0001 file name), `executable: bool` (default `false`) | Emits a root `Tree` containing one `File` entry with `filename` and `executable`. |
 | Unpack (exactly one) | `untar` | *(none)* | Decodes POSIX ustar / PAX / GNU tar stream (`tar`) into canonical entries. |
 | Unpack (exactly one) | `unzip` | *(none)* | Decodes ZIP archive (`zip`) via validated Central Directory. |
-| Tree | `strip_prefix` | `prefix: String` (normalized relative path, no leading/trailing `/`, no `.` or `..`) | Removes leading `<prefix>/` from every entry path. If a directory entry equals `<prefix>`, it becomes the virtual root. Fails closed if any entry does not match `<prefix>` (preventing silent file drops or unintended root leaks). |
+| Tree | `strip_prefix` | `prefix: String` (normalized relative path, no leading/trailing `/`, no `.` or `..`) | Removes leading `<prefix>/` from every entry path. Root `.`/`./`, ancestor directory entries along a multi-segment `<prefix>` (e.g., `a/` for `a/b`), and directory `<prefix>` itself become the virtual root; non-directory entries at an ancestor or unrelated paths outside `<prefix>` fail closed (Section 4). |
 | Tree | `subpath` | `path: String` (normalized relative path) | Projects the directory at `<path>` as the new root `Tree`, discarding siblings outside `<path>`. Fails closed if `<path>` does not exist or is not a directory. |
 
 Pipeline grammar validation runs **before** any network or disk I/O:
@@ -421,8 +431,8 @@ platforms = ["linux", "macos", "windows"]
 kind = "https"
 url = "https://releases.example.com/acme-cc/acme-cc-1.4.0-aarch64-darwin.tar.zst"
 size = 71722598
-blake3 = "e3a71d0b..."
-sha256 = "8f434346..."
+blake3 = "blake3:e3a71d0b..."
+sha256 = "sha256:8f434346..."
 
 [artifact.pipeline]
 adapter_version = 1
@@ -443,6 +453,20 @@ unicode_normalization_collisions = false
 has_symlinks = true
 ```
 
+For local file recipes declared with `source = { path = "..." }` in
+`loom.toml`, `[artifact.source]` records `kind = "path"` with a normalized
+project-relative POSIX path (forbidding absolute paths and `..` escapes out of
+the project root in v1):
+
+```toml
+[artifact.source]
+kind = "path"
+path = "vendor/acme-sdk-1.0.tar.zst"
+size = 12345678
+blake3 = "blake3:4a90bc12..."
+sha256 = "sha256:9c12ef34..."
+```
+
 #### Bundler/Cargo-Style Platform Compatibility Contract
 
 Platform compatibility spans three deliberately separated layers across RFCs
@@ -457,17 +481,22 @@ Platform compatibility spans three deliberately separated layers across RFCs
    sysroot or OCI layer without host-filesystem errors.
 2. **Declared target compatibility (`loom lock`, this RFC):** During `loom lock`,
    after building the canonical post-transform `Tree`, Loom computes
-   deterministic **portability facts** across every `Tree` entry:
+   deterministic **portability facts** across every `Tree` entry (using a
+   pinned Unicode standard version—Unicode 15.1 under `adapter_version = 1`—for
+   simple case-folding and `NFC`/`NFD` normalization so computed facts never
+   drift across host OSes or future crate updates; changing the Unicode table
+   version requires bumping `adapter_version`):
    - `windows_invalid_names`: `true` if any entry name is a Windows reserved
      device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`,
      case-insensitively with or without extension), contains a Windows-forbidden
      character (`<`, `>`, `:`, `"`, `|`, `?`, `*`, or ASCII control bytes
      `0x00..=0x1F`), or ends with an ASCII space or `.`.
    - `case_collisions`: `true` if any single parent `Tree` contains two distinct
-     entry names that collide under ASCII or Unicode simple case-folding.
+     entry names that collide under pinned-version ASCII or Unicode simple
+     case-folding.
    - `unicode_normalization_collisions`: `true` if any single parent `Tree`
-     contains two distinct UTF-8 byte sequences that collide under Unicode
-     `NFC`/`NFD` normalization (e.g., NFC `caf\u{00E9}` vs. NFD
+     contains two distinct UTF-8 byte sequences that collide under pinned-version
+     Unicode `NFC`/`NFD` normalization (e.g., NFC `caf\u{00E9}` vs. NFD
      `cafe\u{0301}`).
    - `has_symlinks`: `true` if the `Tree` contains at least one `Symlink` entry
      (recorded as an informational fact for tooling and Windows privilege
@@ -499,20 +528,27 @@ Platform compatibility spans three deliberately separated layers across RFCs
 
 #### Lockfile Contracts
 
-1. **Source commitment:** `source.size` (`u64`) and `source.blake3` (64
-   lowercase hex chars) are mandatory. `source.sha256` (64 lowercase hex chars)
-   is always computed and recorded during streaming acquisition for external
-   auditability and parity with upstream checksum files.
+1. **Source commitment:** `source.kind` (`"https"` or `"path"`), `source.size`
+   (`u64`), and `source.blake3` (`"blake3:<64-lowercase-hex>"`, matching RFC
+   0001's canonical textual digest format) are mandatory. `source.sha256`
+   (`"sha256:<64-lowercase-hex>"`) is always computed and recorded during
+   streaming acquisition for external auditability and parity with upstream
+   checksum files. For `kind = "path"`, `source.path` is the normalized
+   project-relative POSIX path with no leading `/` and no `..` escape outside
+   the project root.
 2. **Adapter and transform versioning:** `pipeline.adapter_version` and each
    step's `version` pin the exact interpretation semantics (path validation,
    symlink normalization, tar/zip parser rules, backward-hardlink resolution,
-   transform behavior). If a future Loom release changes an adapter's canonical
-   output semantics, it bumps the version number rather than silently producing
-   a different `tree_digest` for existing lockfiles.
+   transform behavior, and the pinned Unicode version for `[artifact.portability]`
+   facts). If a future Loom release changes an adapter's canonical output or
+   portability-fact semantics, it bumps the version number rather than silently
+   producing a different `tree_digest` or portability record for existing
+   lockfiles.
 3. **Output & portability commitment:** `output.wire_version` pins RFC 0001's
    `LOOM` framing version (`1`), `output.tree_digest` pins the exact root `Tree`
-   digest (`kind = 1`), and `[artifact.portability]` pins the deterministic
-   portability facts computed over that `Tree`.
+   digest (`"blake3:<64-lowercase-hex>"`, `kind = 1`), and
+   `[artifact.portability]` pins the deterministic portability facts computed
+   over that `Tree`.
 4. **Explicitly excluded fields (`ax:logical-identity-over-physical-layout`):**
    `loom.lock` MUST NOT record `profile_id`, `ChunkMap` digests, chunk lists,
    local store paths, wall-clock timestamps, or host metadata. Rechunking local
@@ -522,26 +558,29 @@ Platform compatibility spans three deliberately separated layers across RFCs
    `recipe_digest` from `loom.toml` and verify it matches
    `artifact.recipe_digest`. If `loom.toml` changed without re-running
    `loom lock`, Loom fails closed with a diagnostic instructing the user to run
-   `loom lock` (or `--frozen` in CI to enforce lockfile cleanliness).
+   `loom lock` (and `--frozen` in CI strictly rejects missing or drifted
+   lockfiles).
 
 #### Deterministic Rebuild Invariant
 
 On a cold store (including immediately after `rm -rf ~/.loom/store`):
 
 1. Read `loom.toml` and `loom.lock`; verify `recipe_digest` matches.
-2. Check `~/.loom/store/v1/catalog.sqlite` for `output.tree_digest` with a
-   complete, verified `ChunkMap` closure. If present, register/refresh the weak
-   `lockfile_roots` pointer for `loom.lock` and reuse the cached tree directly
-   (no network I/O).
+2. Check `~/.loom/store/v1/catalog.sqlite` for an existing `snapshots` row
+   whose `root_tree_digest == output.tree_digest` with a complete, verified
+   `snapshot_maps` closure. If present, durably upsert `lockfile_roots` (when
+   inserting or changing `(lockfile_path, artifact_name) -> snapshot_id`) and
+   reuse the cached snapshot directly (no network I/O).
 3. On cache miss, fail closed if `--offline` was passed; otherwise acquire the
    source bytes, checking `size`, `blake3`, and `sha256` (if recorded).
 4. Execute the exact locked `pipeline.steps` through the archive trust-boundary
    gate into the ingest sink, producing `computed_tree_digest` and recomputed
    portability facts.
 5. Assert `computed_tree_digest == lock.output.tree_digest` **before**
-   committing the `recipe_cache` / `lockfile_roots` entries or touching any
-   materialization target. Any mismatch aborts with a hard integrity error,
-   leaving the catalog unmodified.
+   committing the `snapshots` (`origin = 'remote_recipe'`), `snapshot_maps`,
+   `lockfile_roots`, and `usage` entries or touching any materialization target.
+   Any mismatch aborts with a hard integrity error, leaving the catalog
+   unmodified.
 
 ### 3. Decoupled Acquisition and Interpretation Architecture
 
@@ -570,112 +609,101 @@ dispatched push pipeline**:
 #### Stage A: Byte Acquisition
 
 Acquisition is responsible solely for obtaining a verified byte stream (or
-verified seekable handle) with bounded resource consumption:
-
-```rust
-pub struct SourceDigest {
-    pub size: u64,
-    pub blake3: [u8; 32],
-    pub sha256: [u8; 32],
-}
-
-/// Strict ceilings enforced incrementally while streaming.
-pub struct AcquisitionLimits {
-    pub max_compressed_bytes: u64,
-    pub connect_timeout: Duration,
-    pub read_timeout: Duration,
-    pub max_redirects: u32,
-}
-```
+verified seekable handle) while computing streaming `(size, blake3, sha256)`
+digests and enforcing incremental resource ceilings (`max_compressed_bytes`,
+connect timeout, read timeout, and bounded redirect count):
 
 - **`LocalFileSource`:** Opens a regular file (rejecting FIFOs, sockets, and
   directories), wraps reads in `HashingReader` (computing streaming BLAKE3 and
   SHA-256 simultaneously without `mmap`, consistent with RFC 0002's `SIGBUS`
   avoidance), and enforces `max_compressed_bytes`.
-- **`HttpsSource`:** Uses synchronous streaming HTTP/HTTPS via `ureq` (`3.6`),
-  keeping Loom daemonless and free of an async runtime in MAP. Enforces HTTPS
+- **`HttpsSource`:** Uses synchronous streaming HTTP/HTTPS via `ureq`, keeping
+  Loom daemonless and free of an async runtime in MAP. Enforces the HTTPS
   scheme, system/webpki TLS verification, bounded redirects (rejecting
-  HTTPS-to-HTTP downgrades), connect/read timeouts, and `max_compressed_bytes`.
-  If the server supplies `Content-Length` exceeding `max_compressed_bytes` (or
-  disagreeing with a locked `source.size`), Loom aborts before downloading the
-  body; however, the *streamed* byte count and cryptographic hashes remain the
-  sole authoritative check.
+  HTTPS-to-HTTP downgrades and **stripping `Authorization` and `.netrc`-derived
+  credential headers on any cross-origin redirect** where scheme, host, or port
+  changes), connect/read timeouts, and `max_compressed_bytes`. If the server
+  supplies `Content-Length` exceeding `max_compressed_bytes` (or disagreeing
+  with a locked `source.size`), Loom aborts before downloading the body;
+  however, the *streamed* byte count and cryptographic hashes remain the sole
+  authoritative check.
 
 #### Stage B: Format Interpretation & Fallible Visitor (`IngestSink`)
 
 Instead of returning iterators of entry readers, format decoders accept a
-mutable reference to a fallible visitor (`IngestSink`) via static dispatch:
-
-```rust
-pub trait IngestSink {
-    fn visit_dir(&mut self, path: &CanonicalRelPath) -> Result<(), IngestError>;
-
-    fn visit_file<R: std::io::Read>(
-        &mut self,
-        path: &CanonicalRelPath,
-        executable: bool,
-        size_hint: Option<u64>,
-        reader: &mut R,
-    ) -> Result<(), IngestError>;
-
-    fn visit_symlink(
-        &mut self,
-        path: &CanonicalRelPath,
-        target: &str,
-    ) -> Result<(), IngestError>;
-}
-```
-
-A closed enum (`ArchiveFormat::{Raw, Tar, Zip}` and
-`Compression::{None, Gzip, Zstd}`) dispatches statically at the top of the
-pipeline—no trait objects are required for adapters. Each format handles I/O
-according to its physical geometry:
+mutable reference to a fallible visitor (`IngestSink`) via static enum dispatch
+over `ArchiveFormat::{Raw, Tar, Zip}` and `Compression::{None, Gzip, Zstd}`—no
+trait objects are required. The visitor exposes three fallible entry callbacks:
+`visit_dir(path)`, `visit_file(path, executable, size_hint, reader)`, and
+`visit_symlink(path, target)`. Each format handles I/O according to its
+physical geometry:
 
 - **`raw` (optional `gunzip`/`unzstd`):** Wraps `HashingReader` in a bounded
-  decompressor (if configured) and calls `sink.visit_file(...)` once. Memory
-  usage is $O(\text{max\_chunk\_size})$ (~2 MiB).
+  decompressor (if configured) and calls `visit_file` once. Memory usage is
+  $O(\text{max\_chunk\_size})$ (~2 MiB).
 - **`tar` (optional `gunzip`/`unzstd`):** Purely sequential single-pass
-  streaming using `tar` (`0.4.47`) over `flate2` (`1.1`) or `zstd` (`0.14`).
+  streaming using `tar` over `flate2` (multi-member `MultiGzDecoder`) or `zstd`.
   Each entry reader is wrapped in a bomb-accounting reader and streamed straight
-  into `sink.visit_file`, which runs FastCDC v2020 and writes loose chunks via
+  into `visit_file`, which runs FastCDC v2020 and writes loose chunks via
   `BlobStore::put_if_absent` (RFC 0002) on the fly. No temporary extraction
   directory is created.
-- **`zip` (`zip` `9.10`):** A ZIP archive's authoritative table of contents (the
+- **Exact EOF verification for streaming decompressors (`gunzip` / `unzstd`):**
+  Single-member decoders can stop reading the outer stream as soon as an inner
+  frame trailer ends, leaving trailing bytes unhashed. For `gunzip`, Loom uses
+  `MultiGzDecoder` (supporting valid concatenated multi-member gzip streams
+  while rejecting malformed trailing garbage); for both `gunzip` and `unzstd`
+  (and uncompressed `tar` after its end-of-archive blocks), once inner decoding
+  finishes, Loom MUST explicitly drain and verify exact EOF on the outer
+  `HashingReader`—rejecting unexpected trailing unconsumed bytes—so
+  `source.size`, `source.blake3`, and `source.sha256` cover 100% of acquired
+  bytes.
+- **`zip` (`zip` crate):** A ZIP archive's authoritative table of contents (the
   Central Directory and End of Central Directory record) lives at the *end* of
   the file; local file headers may omit lengths (data descriptors) or disagree
   with the Central Directory in crafted archives. Streaming ZIP sequentially
   from local headers is therefore unsafe and explicitly forbidden.
-  - For `LocalFileSource`, Loom hashes the file sequentially to verify
-    `SourceDigest` (with pre-lock identity or stat-stability check), then seeks
-    to `0` and opens `zip::ZipArchive` directly on the file handle.
+  - For `LocalFileSource`, Loom hashes the file sequentially to verify exact
+    `size`, `blake3`, and `sha256` (with pre-lock identity or stat-stability
+    check), then seeks to `0` and opens `zip::ZipArchive` directly on the file
+    handle.
   - For `HttpsSource`, Loom streams the HTTP body through `HashingReader` into a
-    bounded temporary spool file (created via `tempfile` `3.27.0`, automatically
-    unlinked on drop), defaulting to `~/.loom/store/v1/tmp/` (swept by `loom gc`
-    on crash). Because unpacked file payloads stream independently into
+    bounded temporary spool file (created via `tempfile`, automatically unlinked
+    on drop), defaulting to `~/.loom/store/v1/tmp/` (swept by `loom gc` on
+    crash). Because unpacked file payloads stream independently into
     `BlobStore`—unlike RFC 0002's chunk staging, which requires same-volume
     atomic rename—Loom honors `LOOM_TMPDIR` to redirect HTTPS ZIP spool files
     onto an alternate scratch volume when `~/.loom` resides on a tight home
     partition. The default spool cap matches `max_compressed_bytes` (`4 GiB`).
-    Once EOF is reached, Loom verifies exact `source.size` and `source.blake3`
-    (for locked fetches), opens `ZipArchive` over the verified spool file, and
-    pushes every Central-Directory entry through `IngestSink`.
+    Once EOF is reached, Loom verifies exact `source.size`, `source.blake3`, and
+    `source.sha256` (for locked fetches), opens `ZipArchive` over the verified
+    spool file, and pushes every Central-Directory entry through `IngestSink`.
+  - **ZIP header consistency & compression methods:** While decoding each entry,
+    Loom verifies consistency between Central Directory metadata and the Local
+    File Header (entry name, compression method, CRC-32, and sizes—accounting
+    for data-descriptor flags), rejects unsupported compression methods
+    (permitting standard `Stored` and `Deflate` in v1) and encrypted entries
+    fail-closed, and bounds `S_IFLNK` symlink target reads by `max_path_bytes`
+    before buffering.
 
 #### Stage C: Staged Commit Semantics
 
 As `IngestSink` receives entries, it validates every trust boundary, resolves
-valid backward-referencing TAR internal hardlinks, applies `strip_prefix` /
-`subpath`, streams regular file payloads into loose chunks via
-`BlobStore::put_if_absent` (RFC 0002), and builds an in-memory canonical
-directory graph and `ChunkMap` table.
+valid backward-referencing TAR internal hardlinks (after `strip_prefix` and
+before `subpath`), applies `strip_prefix` / `subpath`, streams regular file
+payloads into loose chunks via `BlobStore::put_if_absent` (RFC 0002)—with empty
+files (`size == 0`) recording `file_digest = BLAKE3(b"")` and exempt from
+requiring a `ChunkMap` object or `snapshot_maps` row per RFC 0001/0002—and
+builds an in-memory canonical directory graph and `ChunkMap` table.
 
 Because loose chunks are immutable and content-addressed, writing chunks during
 streaming cannot corrupt any existing store state if the archive later fails a
 trust check, platform compatibility check, or hash mismatch at the final byte;
 any orphaned chunks are cleanly reclaimed by `loom gc`. Only after:
 
-1. the entire archive stream reaches clean EOF (verifying trailing tar/gzip/zstd
-   checksums and rejecting trailing unconsumed garbage beyond locked `size`),
-2. `SourceDigest` matches `loom.lock` (when locked),
+1. the entire archive stream reaches clean EOF and the outer `HashingReader` is
+   drained to exact EOF (verifying trailing tar/gzip/zstd checksums and
+   rejecting unexpected trailing bytes),
+2. the acquired `(size, blake3, sha256)` matches `loom.lock` (when locked),
 3. every path, symlink, duplicate, entry-type, hardlink, and expansion invariant
    holds,
 4. during `loom lock`, computed portability facts satisfy every platform
@@ -684,8 +712,8 @@ any orphaned chunks are cleanly reclaimed by `loom gc`. Only after:
 
 does Loom serialize all `Tree` and `ChunkMap` objects in RFC 0001 binary wire
 format and commit them in a single SQLite transaction (`synchronous=FULL`)
-alongside the `recipe_cache` / `lockfile_roots` entries and pinned `ChunkMap`
-selections.
+alongside the unified `snapshots` (`origin = 'remote_recipe'`), `snapshot_maps`,
+`lockfile_roots`, and `usage` rows (RFC 0002).
 
 ### 4. Archive Trust Boundaries (Fail-Closed)
 
@@ -697,14 +725,19 @@ collisions—are evaluated against declared `platforms` during `loom lock` as
 specified in Section 2 and against the actual target volume during
 `loom checkout` per RFC 0002):
 
-1. **Path canonicalization & traversal rejection (RFC 0001 Tier A wire validity):**
+1. **Path canonicalization, root `.`/`./`, `strip_prefix` ancestors, & traversal rejection (RFC 0001 Tier A wire validity):**
    - Reject non-UTF-8 paths (v1 portable profile per RFC 0001), empty paths, NUL
      bytes, and backslashes (`\`).
    - Reject absolute paths (leading `/` or Windows drive prefixes such as `C:`
      or UNC prefixes).
-   - Reject `.` or `..` components anywhere in raw archive paths (except a
-     benign leading `./` wrapper normalized *before* `strip_prefix`—rejecting
-     internal `./` or any `..` component unconditionally).
+   - Normalize a benign leading `./` wrapper *before* `strip_prefix`, and treat
+     a standalone root directory entry `.` or `./` (as emitted by `tar -C dir .`)
+     as the virtual root rather than failing closed; reject internal `./` or
+     any `..` component unconditionally.
+   - For multi-segment `strip_prefix = "a/b"`, allow ancestor directory entries
+     (`a/`, `a/b/`) as virtual root ancestors while rejecting non-directory
+     entries at an ancestor (e.g., a file or symlink named `a`) or any
+     unrelated path outside `a/b/` fail-closed.
    - Enforce `max_path_bytes` (default `4096`) and `max_path_depth` (default
      `128`).
 2. **Exact duplicate and path/directory conflict rejection:**
@@ -717,35 +750,50 @@ specified in Section 2 and against the actual target volume during
      to enforce `loom.toml`'s declared `platforms` (Section 2) without blocking
      legitimate Linux-only sysroots (`platforms = ["linux"]`) from being stored
      in `~/.loom/store`.
-3. **Symlink escape validation:**
+3. **Symlink escape validation (lexical & symlink-chain containment):**
    - Reject absolute symlink targets (starting with `/`, `\`, or drive letter)
      and backslashes (`\`) in wire symlink targets (matching RFC 0001's
      canonical POSIX `/` symlink target rule).
-   - Resolve each relative symlink target lexically against its parent directory
-     within the **post-transform** (`strip_prefix` / `subpath`) root. If the
-     running directory depth ever drops below `0` at any intermediate step
-     (e.g., `a/../../a/file` escapes the root even though it lands back inside),
-     reject the archive.
    - Reject symlink entries whose target contains NUL bytes or exceeds
-     `max_path_bytes`.
-4. **Entry type normalization & TAR internal hardlink resolution:**
-   - Permit regular files (normalized to RFC 0001's `executable: bool`, true iff
-     `(mode & 0o111) != 0`), directories, symlinks, and valid backward-referencing
-     TAR internal hardlinks (`EntryType::Link`).
+     `max_path_bytes` (for ZIP `S_IFLNK` entries, enforce `max_path_bytes` as a
+     hard read ceiling before buffering the target payload).
+   - Enforce both lexical depth containment and RFC 0001's symlink-chain
+     containment within the **post-transform** (`strip_prefix` / `subpath`)
+     root: resolve intermediate symlink components inside the resulting `Tree`
+     using a bounded hop limit (default `40`) and cycle detection, rejecting
+     symlink cycles or any resolved path that ever drops below root depth `0`
+     at any intermediate step (e.g., `a/../../a/file` or a two-symlink chain
+     `a/b -> ..` followed by `a/b/../../escape`).
+4. **Entry type normalization, TAR headers, & backward internal hardlink resolution:**
+   - Permit regular files (normalized to RFC 0001's frozen executable-bit rule:
+     `executable = (mode & 0o100) != 0`, owner-execute bit matching Git so
+     `loom ingest` of an unpacked tarball and `loom lock` of the same tarball
+     always produce identical `Tree` digests), directories, symlinks, and valid
+     backward-referencing TAR internal hardlinks (`EntryType::Link`).
+   - Allow and safely skip POSIX PAX global extended headers
+     (`EntryType::XGlobalHeader`, typeflag `'g'`, routinely emitted by
+     `git archive`) while continuing to reject unsupported entry types.
+   - Inspect PAX extended headers on `EntryType::Regular` entries and **reject
+     any `GNU.sparse.*` key fail-closed** (in addition to rejecting
+     `EntryType::GNUSparse` headers), preventing sparse tarballs from silently
+     unpacking raw sparse-map metadata as file payload.
    - **Backward-referencing TAR internal hardlinks (`EntryType::Link`):**
      Real-world toolchain tarballs (such as LLVM/Clang and Git releases) encode
      identical binaries (`clang`/`clang++`, `git`/`git-upload-pack`) via
      internal TAR hardlinks. To ingest these tarballs cleanly while strictly
-     upholding `ax:independence-over-aliasing`:
+     upholding `ax:independence-over-aliasing`, hardlink resolution runs
+     **after `strip_prefix` and before `subpath`**:
      - Validate the hardlink's `link_name` through the exact same path
        canonicalization and `strip_prefix` rules as entry paths, rejecting
        absolute, escaping (`..`), non-UTF-8, or external targets fail-closed.
-     - Look up `link_name` in the table of regular files already decoded earlier
-       in the same TAR stream. If found, emit an **independent RFC 0001 `File`
-       entry** reusing the target's exact `(file_digest, size, executable,
-       map_digest)` without re-reading payload bytes or recording any hardlink
-       group on the wire. On checkout, both paths materialize as independent CoW
-       clones or copies sharing the underlying store chunks.
+     - Look up the post-`strip_prefix` `link_name` in the table of regular
+       files already decoded earlier in the same TAR stream (before `subpath`
+       pruning, so a hardlink inside `subpath` targeting a file outside
+       `subpath` still resolves cleanly). If found, emit an **independent RFC
+       0001 `File` entry** reusing the target's exact `(file_digest, size,
+       executable, map_digest)` without re-reading payload bytes or recording
+       any hardlink group on the wire. On checkout, both paths materialize as
+       independent CoW clones or copies sharing the underlying store chunks.
      - Account the resolved `size` toward `max_uncompressed_bytes` (logical
        output ceiling) so a crafted TAR cannot use thousands of hardlinks to a
        large file as a checkout amplification bomb.
@@ -753,7 +801,8 @@ specified in Section 2 and against the actual target volume during
        sequential stream), self-links, and hardlinks targeting directories or
        symlinks fail-closed.
    - Reject FIFOs, character devices, block devices, Unix domain sockets,
-     GNU/PAX sparse headers, GNU multi-volume headers, and encrypted ZIP
+     GNU/PAX sparse headers (`EntryType::GNUSparse` or PAX `GNU.sparse.*`), GNU
+     multi-volume headers, and encrypted or unsupported-compression ZIP
      entries.
    - Discard `uid`/`gid`, `mtime`, ACLs, and xattrs during portable `Tree`
      construction (`ax:logical-identity-over-physical-layout`).
@@ -774,20 +823,21 @@ specified in Section 2 and against the actual target volume during
      triggered limit and how to raise it explicitly if a legitimate giant
      archive requires it.
 
-### 5. Three-Tier Durability Model, Lockfile Liveness, and Catalog Extensions
+### 5. Three-Tier Durability Model, Lockfile Liveness, and Unified Catalog Schema
 
-RFC 0002 introduces `~/.loom/store/v1/catalog.sqlite` (`rusqlite` `0.44.0`
-bundled, WAL mode, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout`)
-alongside checksummed `snapshots/<id>.meta` rebuild exports. RFC 0004 extends
-the catalog to enforce Loom's three-tier durability contract
-(`ax:explicit-durability-boundaries`) while preserving RFC 0002's empty-database
-rebuild guarantee for every Tier 1 pin:
+RFC 0002 defines `~/.loom/store/v1/catalog.sqlite` (`rusqlite` bundled, WAL
+mode, `synchronous=FULL`, `foreign_keys=ON`, `PRAGMA fullfsync = ON` on macOS,
+and `?immutable=1` read-only store support) alongside checksummed
+`snapshots/<id>.meta` rebuild exports. RFC 0004 builds directly on RFC 0002's
+**single unified logical catalog schema** to enforce Loom's three-tier
+durability contract (`ax:explicit-durability-boundaries`) while preserving
+RFC 0002's empty-database rebuild guarantee for every Tier 1 pin:
 
 | Tier | Members | Authoritative Source of Truth | On-Disk `.meta` Backup | Eligible for Budget Auto-Eviction? | Lifecycle / Removal |
 | --- | --- | --- | --- | --- | --- |
-| **Tier 1 — Never Auto-Evict** | Explicit pins (`loom pin <ref> [--name <tag>]`), named local snapshots (`loom ingest/sync --name <tag>`), and active in-flight ops (`journal/`) | `~/.loom/store/v1/` (`snapshots/<id>.meta` + chunks) | **Yes** (mandatory before SQLite commit) | **Never** | Explicit `loom unpin <name\|id>`, then `loom gc` (or recovery completion for journals) |
-| **Tier 2 — Live While Referenced** | Artifacts referenced by existing project `loom.lock` files on disk (`lockfile_roots`) | External project `loom.lock` on disk | No (rebuildable from `loom.lock`) | **Never while referenced** | Drops automatically into Tier 3 when `loom.lock` is deleted or supersedes `tree_digest` |
-| **Tier 3 — Budget-Evictable Cache** | Unreferenced remote recipe caches (Band A) and unnamed local `ingest`/`sync` snapshots (Band B) | Local cache only (Band A rebuildable if lockfile restored from Git; Band B local-only) | No | **Yes** (cost/frequency-aware under `20 GiB` default cap; Band A before Band B) | Opportunistic auto-GC or `loom gc [--prune-cache]` |
+| **Tier 1 — Never Auto-Evict** | Explicit pins (`loom pin <ref> [--name <tag>]`), named local snapshots (`loom ingest/sync --name <tag>`), and active in-flight ops (`journal/*.loom-journal`) | `~/.loom/store/v1/` (`snapshots/<id>.meta` + chunks) | **Yes** (mandatory before SQLite commit) | **Never** | Explicit `loom unpin <name\|id>`, then `loom gc` (or recovery completion for journals) |
+| **Tier 2 — Live While Referenced** | Snapshots referenced by existing project `loom.lock` files on disk (`lockfile_roots`) | External project `loom.lock` on disk | No (rebuildable from `loom.lock`) | **Never while referenced** | Drops automatically into Tier 3 when `loom.lock` is deleted or supersedes `tree_digest` |
+| **Tier 3 — Budget-Evictable Cache** | Unreferenced remote recipe snapshots (`origin = 'remote_recipe'`, Band A) and unnamed local `ingest`/`sync` snapshots (Band B) | Local cache only (Band A rebuildable if lockfile restored from Git; Band B local-only) | No | **Yes** (cost/frequency-aware under `20 GiB` default cap; Band A before Band B) | Opportunistic auto-GC or `loom gc [--prune-cache]` |
 
 Any artifact—local snapshot *or* remote recipe tree—can be explicitly promoted
 into Tier 1 via `loom pin <ref> [--name <tag>]` for guaranteed offline
@@ -795,74 +845,91 @@ availability. When an unnamed local snapshot is created via `loom ingest` or
 `loom sync` without `--name`, Loom prints a concise one-line hint telling the
 user how to run `loom pin <id> --name <tag>` if they want Tier 1 permanence.
 
-#### Logical Catalog Tables Added by RFC 0004
+#### Unified Logical Catalog Contracts (Shared with RFC 0002 & RFC 0003)
 
-Building on RFC 0002's `objects(kind, digest, bytes)`, `tree_edges`,
-`map_chunks`, `snapshots`, `snapshot_maps`, and `tags` tables:
+Rather than maintaining parallel recipe-cache tables, remote recipe artifacts
+live in RFC 0002's exact same snapshot model (with canonical
+`snap_<26-char-UPPERCASE-ULID>` identifiers, and every foreign key into
+`objects(kind, digest, bytes)` using composite `(kind, digest)` with `kind = 1`
+for `Tree` or `kind = 2` for `ChunkMap`):
 
-- **`lockfile_roots` (Tier 2 weak pointers):**
-  - `lockfile_path` (canonicalized UTF-8 absolute path to a project `loom.lock`)
-  - `artifact_name` (artifact name inside that `loom.lock`)
-  - `tree_digest` (32-byte BLAKE3, FK to `objects`)
-  - `recipe_digest` (32-byte BLAKE3)
-  - `last_seen_at` (Unix epoch seconds)
-  - Primary key `(lockfile_path, artifact_name)` (or `(lockfile_path, tree_digest)`
-    pinned in Stage 2 DDL).
-  - Updated automatically whenever `loom lock`, `loom fetch`, or `loom checkout`
-    operates on a project's `loom.lock` (replacing stale rows for that
-    `lockfile_path` whose `artifact_name` was removed or updated).
-- **`recipe_cache` (remote recipe cache entries & cost/frequency telemetry):**
-  - `cache_id` (primary key)
-  - `recipe_digest` (32-byte BLAKE3)
-  - `source_blake3` (32-byte BLAKE3)
-  - `tree_digest` (32-byte BLAKE3, FK to `objects`)
-  - `logical_bytes` (`u64`)
-  - `acquisition_cost` (estimated fetch/decode weight, e.g., compressed bytes +
-    fixed network cost)
-  - `created_at` (Unix epoch seconds)
-  - `last_used_at` (Unix epoch seconds)
-  - `decayed_freq` (`f64`, exponentially decayed access counter)
-  - `use_count` (`u64`)
-- **`recipe_cache_maps`:**
-  - `(cache_id, map_digest)` — pins the exact RFC 0001 `ChunkMap` digests
-    selected for each file in this cached `Tree`, matching how snapshots pin
-    their `map_digest`s in `snapshot_maps` (RFC 0002).
+- **`snapshots(snapshot_id, root_tree_digest, origin, created_at, logical_bytes, recipe_digest, source_summary)`**
+  — Single unified table for all snapshots (`origin IN ('local_ingest',
+  'local_sync', 'remote_recipe')`), with `(1, root_tree_digest)` referencing
+  `objects(kind, digest)`. Remote recipe fetches commit an `origin =
+  'remote_recipe'` row populated with `recipe_digest` and `source_summary`.
+- **`snapshot_maps(snapshot_id, file_digest, map_digest)`** — Exact 1-to-1
+  `ChunkMap` pinning for every non-empty file in every snapshot (local *or*
+  remote), with `(2, map_digest)` referencing `objects(kind, digest)`.
+- **`pins(pin_id, snapshot_id, name UNIQUE NULLABLE, state IN ('reserved', 'active'), op_uuid NULLABLE, pinned_at)`**
+  — Tier 1 explicit pins and RFC 0003 sync tag reservations. All read/lookup
+  paths filter `state = 'active'`; name uniqueness and GC protection cover both
+  `'reserved'` and `'active'` rows.
+- **`lockfile_roots(lockfile_path, artifact_name, snapshot_id, tree_digest, recipe_digest, last_seen_at)`**
+  — Tier 2 weak liveness pointers with primary key `(lockfile_path,
+  artifact_name)`. Each row references a concrete `snapshot_id` in `snapshots`
+  (so Tier 2 unambiguously inherits that snapshot's exact `snapshot_maps`
+  closure!) as well as `(1, tree_digest)` in `objects(kind, digest)`. Updated
+  when `loom lock`, `loom fetch`, or `loom checkout` inserts or changes a
+  project's `(lockfile_path, artifact_name) -> snapshot_id` mapping (replacing
+  stale rows for that `lockfile_path`).
+- **`usage(snapshot_id, last_used_at, use_count, decayed_freq, acquisition_cost)`**
+  — Tier 3 cost/frequency-aware (GDSF) eviction telemetry keyed by
+  `snapshot_id`, covering both remote recipe snapshots (Band A, where
+  `acquisition_cost` reflects fetch/decode weight such as compressed bytes plus
+  fixed network overhead) and unnamed local snapshots (Band B).
+- **Rebuildable relational indexes (RFC 0002):** `tree_edges`, `map_chunks`,
+  and `chunk_map_index`, derived solely from `objects` and maintained/swept by
+  both `loom gc` and `loom catalog rebuild`.
 
 #### Tier 1 Disaster Recovery (`snapshots/<id>.meta`)
 
 Every Tier 1 pin—whether created via `loom ingest --name <tag>`,
 `loom sync --name <tag>`, or `loom pin <ref> [--name <tag>]` (including pinning
-a remote recipe artifact)—MUST atomically write and fsync an independent
-checksummed `~/.loom/store/v1/snapshots/<id>.meta` file containing the canonical
-`Tree` + `ChunkMap` closure and pinned `map_digest` selections *before*
-committing to `catalog.sqlite`.
+a remote recipe snapshot)—follows RFC 0002 / RFC 0003's strict write-order
+invariant: write and verify chunks first, atomically write and fsync
+`~/.loom/store/v1/snapshots/<id>.meta` (containing the canonical `Tree` +
+`ChunkMap` closure, `snapshot_maps`, and all active/reserved pin entries
+`{name, state, op_uuid}` for that snapshot) second, write any RFC 0003
+`journal/<op-uuid>.loom-journal` third, and commit `catalog.sqlite` last.
 
-If `catalog.sqlite` is ever wiped and rebuilt from `snapshots/*.meta` (RFC
-0002), every Tier 1 pin and its pinned `ChunkMap`s are restored intact. Tier 2
+If `catalog.sqlite` is ever wiped and rebuilt via `loom catalog rebuild`
+(RFC 0002), Loom restores `objects`, `tree_edges`, `map_chunks`,
+`chunk_map_index`, `snapshots`, `snapshot_maps`, and `pins` from
+`snapshots/*.meta` plus any live `journal/*.loom-journal` files. Tier 2
 `lockfile_roots` re-register transparently on the next `loom fetch` or
 `loom checkout` in each project, and Tier 3 cache rows rebuild on demand from
 `loom.lock`.
 
-When a user explicitly runs `loom unpin <name|id>`, Loom removes the Tier 1 pin
-from `catalog.sqlite` and removes `snapshots/<id>.meta`. If the underlying
-`tree_digest` is still referenced by a live `loom.lock`, it seamlessly remains
-protected in Tier 2; otherwise it becomes eligible for Tier 3 collection by
-`loom gc`.
+When a user explicitly runs `loom unpin <name|id>`:
+- If other Tier 1 pins remain on that `snapshot_id`, Loom atomically rewrites
+  `snapshots/<id>.meta` (temp + fsync + rename) *before* committing the SQLite
+  `pins` deletion so the on-disk `.meta` ledger remains authoritative.
+- If the last pin on `snapshot_id` is removed, Loom deletes the `pins` row in
+  `catalog.sqlite` first and then unlinks `snapshots/<id>.meta`. If the
+  underlying snapshot is still referenced by a live `loom.lock`, it seamlessly
+  remains protected in Tier 2; otherwise it becomes eligible for Tier 3
+  collection by `loom gc`.
 
-#### Honest, Batched Usage Accounting
+#### Durable `lockfile_roots` Upserts vs. Advisory `usage` Accounting
 
-Loom updates `last_used_at`, `use_count`, and `decayed_freq` (and refreshes
-`lockfile_roots.last_seen_at` when operating on a project's `loom.lock`) when
-Loom itself accesses an artifact (`loom checkout`, `loom fetch` cache hit,
-`loom inspect`). To preserve fast, concurrent read materialization:
+Loom strictly separates durable Tier 2 liveness registration from best-effort
+Tier 3 usage telemetry (`loom checkout`, `loom fetch` cache hit):
 
-- Read commands hold RFC 0002's **shared** OS `flock` through materialization.
-- Usage and `lockfile_roots` touches are buffered in memory per invocation and
-  flushed in a single short SQLite WAL write transaction (`busy_timeout`
-  bounded, e.g., 50 ms) *after* materialization succeeds.
-- If the store is mounted read-only or SQLite reports `SQLITE_BUSY` because a
-  mutator holds the write lock, the telemetry update is skipped cleanly with a
-  debug trace—a missed usage touch must never fail a read-only checkout.
+- **Durable `lockfile_roots` upsert:** Written **only when inserting or
+  changing** `(lockfile_path, artifact_name) -> snapshot_id` (skipped as a
+  no-op when the row already matches on warm cache hits). On writable stores,
+  this write uses SQLite's normal busy timeout and is **never** silently
+  dropped on `SQLITE_BUSY` so Tier 2 protection is always durable once
+  acknowledged. On read-only stores (opened with `?immutable=1` per RFC 0002),
+  `lockfile_roots` writes are skipped cleanly without error.
+- **Advisory `usage` updates:** Updates to `usage` (`last_used_at`,
+  `use_count`, `decayed_freq`) are buffered in memory per invocation and
+  flushed in a single short SQLite WAL write transaction under a bounded
+  `50 ms` busy timeout *after* materialization succeeds under RFC 0002's
+  shared `flock`. If the store is read-only (`?immutable=1`) or SQLite reports
+  `SQLITE_BUSY`, the advisory telemetry update is skipped cleanly with a debug
+  trace—a missed usage touch must never fail a checkout.
 - Loom **never** writes `.loom-receipt` files into checked-out output
   directories and **never** walks working trees during GC.
 
@@ -877,18 +944,18 @@ each distinct `lockfile_path` in `lockfile_roots`:
    Mark all `lockfile_roots` rows for `lockfile_path` as stale and prune them
    (on mutating GC).
 2. **File exists and parses as valid `loom.lock`:** Compare its current
-   `[[artifact]]` `output.tree_digest` set against the recorded rows for
-   `lockfile_path`. Keep every matching `(lockfile_path, tree_digest)` in
-   $R_{\text{tier2}}$ and prune any superseded row whose `tree_digest` no longer
-   appears in the file.
+   `[[artifact]]` `(name, output.tree_digest)` entries against the recorded
+   rows for `lockfile_path`. Keep every matching `(lockfile_path,
+   artifact_name, tree_digest)` in $R_{\text{tier2}}$ and prune any removed or
+   superseded row.
 3. **Transient I/O error (e.g., permission denied or unmounted external volume)
    or corrupt lockfile:** Emit a warning identifying `lockfile_path` and treat
    the recorded rows conservatively (retain them for this pass rather than
    silently evicting an artifact belonging to a temporarily unmounted volume).
 
 Because superseded or deleted lockfiles drop out of `lockfile_roots`
-automatically, their `recipe_cache` rows naturally fall into Tier 3 without
-requiring any manual cleanup command.
+automatically, their `snapshots` (`origin = 'remote_recipe'`) rows naturally
+fall into Tier 3 without requiring any manual cleanup command.
 
 #### Complete Reachability Graph
 
@@ -900,92 +967,120 @@ $$R = R_{\text{tier1}} \cup R_{\text{tier2}} \cup R_{\text{tier3\_retained}}$$
 where:
 
 1. **$R_{\text{tier1}} = R_{\text{pins}} \cup R_{\text{in\_flight\_ops}}$:**
-   - Every active Tier 1 pin (named snapshots and explicit `loom pin` entries),
-     cross-verified against `~/.loom/store/v1/snapshots/<id>.meta`. If an
-     unindexed `.meta` file exists on disk after an interrupted crash, GC fails
-     closed and instructs the user to run catalog recovery rather than deleting
-     chunks referenced by that `.meta` file.
-   - Any active recovery journal in `~/.loom/store/v1/journal/` (RFC 0003),
-     ensuring an interrupted `loom sync` pending recovery can never lose its
-     backing snapshot chunks.
-2. **$R_{\text{tier2}} = R_{\text{live\_lockfiles}}$:** Every cached `Tree` and
-   its pinned `ChunkMap` closure referenced by at least one verified-live
-   `lockfile_roots` entry.
-3. **$R_{\text{tier3\_retained}}$:** The subset of Tier 3 entries (unreferenced
-   `recipe_cache` entries and unnamed local snapshots) retained under the
-   evictable budget policy below.
+   - Every Tier 1 pin row in `pins` with `state IN ('reserved', 'active')`
+     (named snapshots, explicit `loom pin` entries, and in-flight sync
+     reservations).
+   - Any active recovery journal in `~/.loom/store/v1/journal/*.loom-journal`
+     (RFC 0003), ensuring an interrupted `loom sync` pending recovery can never
+     lose its backing snapshot chunks.
+   - **Reconciling `snapshots/*.meta` under `LOCK_EX`:** Before sweeping, GC
+     scans `~/.loom/store/v1/snapshots/*.meta`:
+     - If `snapshots/<id>.meta` exists for a `snapshot_id` **already present in
+       `catalog.sqlite` with zero `'active'`/`'reserved'` pins and no live
+       `.loom-journal` referencing it**, it is a known leftover from an
+       interrupted `loom unpin` or unnamed sync cleanup—GC verifies its
+       checksum and cleanly unlinks the stale `.meta` file.
+     - If `snapshots/<id>.meta` exists for a `snapshot_id` **missing from
+       `catalog.sqlite`** (indicating catalog loss or an interrupted ingest/pin
+       commit), GC **fails closed** and directs the user to run
+       `loom catalog rebuild` rather than deleting chunks referenced by that
+       `.meta` file.
+2. **$R_{\text{tier2}} = R_{\text{live\_lockfiles}}$:** Every concrete
+   `snapshot_id` referenced by at least one verified-live `lockfile_roots`
+   entry (unambiguously pinning its `root_tree_digest` and `snapshot_maps`
+   closure).
+3. **$R_{\text{tier3\_retained}}$:** The subset of Tier 3 `snapshots` rows
+   (unreferenced `origin = 'remote_recipe'` snapshots and unnamed unpinned
+   local `origin IN ('local_ingest', 'local_sync')` snapshots) retained under
+   the evictable budget policy below.
 
-From every root $r \in R$, GC traverses the complete RFC 0001 / RFC 0002 object
-graph using SQLite recursive CTEs over `tree_edges` and `map_chunks`:
+From every root snapshot $r \in R$, GC traverses the complete RFC 0001 / RFC
+0002 object graph using SQLite recursive CTEs over `tree_edges`,
+`snapshot_maps`, and `map_chunks`:
 
 ```text
-root (Tier 1 pin / journal | Tier 2 live loom.lock | Tier 3 retained cache)
+root snapshot (Tier 1 pin / .loom-journal | Tier 2 live lockfile_roots | Tier 3 retained)
   │
-  ├──► root Tree (kind = 1)
+  ├──► root Tree (objects: kind = 1)
   │      └──► recursive child Directory Trees (kind = 1)
   │             └──► File entries (file_digest)
   │
-  └──► pinned ChunkMap selections (map_digest, kind = 2)
+  └──► snapshot_maps selections (objects: kind = 2, map_digest)
          └──► ordered chunks (chunk_digest) -> chunks/xx/<blake3>
 ```
 
-Pinning exact `map_digest` selections per root guarantees deterministic
-reachability even when multiple chunking profiles coexist in the store for the
-same `file_digest`: an old `ChunkMap` (and any chunks unique to it) becomes
-collectible as soon as no live root pins that `map_digest`.
+Pinning exact `map_digest` selections per snapshot in `snapshot_maps`
+guarantees deterministic reachability even when multiple chunking profiles
+coexist in the store for the same `file_digest`: an old `ChunkMap` (and any
+chunks unique to it) becomes collectible as soon as no live snapshot pins that
+`map_digest`.
 
 #### Shared-Chunk Preservation Proof
 
-Let $C(r)$ denote the set of chunk digests reachable from root $r$. Let
-$P = \bigcup_{r \in R_{\text{tier1}} \cup R_{\text{tier2}}} C(r)$ be the
-non-evictable chunk set protected by Tier 1 pins, active journals, and Tier 2
-live `loom.lock` files, and let $K = R_{\text{tier3\_retained}}$ be the retained
-Tier 3 entries. GC computes the deletion candidate set solely as:
+Let $C(r)$ denote the set of chunk digests reachable from root snapshot $r$.
+Let $P = \bigcup_{r \in R_{\text{tier1}} \cup R_{\text{tier2}}} C(r)$ be the
+non-evictable chunk set protected by Tier 1 pins, active `.loom-journal` files,
+and Tier 2 live `loom.lock` files, and let $K = R_{\text{tier3\_retained}}$ be
+the retained Tier 3 snapshots. GC computes the deletion candidate set solely
+as:
 
 $$\text{SweepChunks} = \text{StoredChunks} \setminus \left(P \;\cup\; \bigcup_{k \in K} C(k)\right)$$
 
-For any evicted Tier 3 entry $e \notin K$ and any chunk $c \in C(e)$ that is
+For any evicted Tier 3 snapshot $e \notin K$ and any chunk $c \in C(e)$ that is
 also referenced by any Tier 1 pin, any Tier 2 live `loom.lock`, or any retained
-Tier 3 entry, $c \in P \cup \bigcup_{k \in K} C(k)$, therefore
+Tier 3 snapshot, $c \in P \cup \bigcup_{k \in K} C(k)$, therefore
 $c \notin \text{SweepChunks}$. Evicting $e$ can *only* reclaim chunks whose
-sole live references were evicted Tier 3 entries or already-unreferenced orphans.
+sole live references were evicted Tier 3 snapshots or already-unreferenced
+orphans.
 
 #### Built-In Default Budget and Cost/Frequency-Aware Eviction
 
 Loom ships with a **built-in default evictable cache cap of `20 GiB`**
 (overridable via `cache.budget` in `~/.loom/config.toml` or CLI flag
 `--cache-budget <size>`). The budget governs **Tier 3 evictable store bytes**—the
-physical byte sum of chunks (and metadata objects) reachable from Tier 3 entries
-that are *not* already in the Tier 1 + Tier 2 protected set $P$:
+physical byte sum of chunks (and metadata objects) reachable from Tier 3
+snapshots that are *not* already in the Tier 1 + Tier 2 protected set $P$:
 
 1. Compute the protected chunk set $P = \bigcup_{r \in R_{\text{tier1}} \cup R_{\text{tier2}}} C(r)$.
 2. Compute the Tier 3 evictable chunk set
-   $U = \left(\bigcup_{e \in \text{Tier3}} C(e)\right) \setminus P$ and its
-   physical byte sum `evictable_bytes`.
-3. If `evictable_bytes <= budget`, retain all Tier 3 entries.
+   $U = \left(\bigcup_{e \in \text{Tier3}} C(e)\right) \setminus P$, per-chunk
+   reference counts $\text{refcount}_U(c)$ across remaining Tier 3 snapshots,
+   and the physical byte sum `evictable_bytes`.
+3. If `evictable_bytes <= budget`, retain all Tier 3 snapshots.
 4. Otherwise, partition Tier 3 into two strict eviction bands (excluding any
-   entry created or touched by the currently executing command):
-   - **Band A — Unreferenced remote recipe caches** (evicted first, because they
-     remain deterministically reconstructible if an old `loom.lock` is checked
-     out from Git history).
-   - **Band B — Unnamed local `ingest`/`sync` snapshots** (evicted only after
+   snapshot created or touched by the currently executing command):
+   - **Band A — Unreferenced remote recipe snapshots** (`origin =
+     'remote_recipe'`, evicted first because they remain deterministically
+     reconstructible if an old `loom.lock` is checked out from Git history).
+   - **Band B — Unnamed local `ingest`/`sync` snapshots** (`origin IN
+     ('local_ingest', 'local_sync')` with no row in `pins`, evicted only after
      Band A is exhausted and `evictable_bytes` still exceeds `budget`).
 5. Within each band, rather than pure LRU—which suffers from scan pollution when
    a single one-off multi-gigabyte dataset fetch evicts small, frequently-used
    toolchains—Loom ranks candidates using a **cost/frequency-aware** score from
-   the Greedy-Dual-Size-Frequency (GDSF) family:
+   the Greedy-Dual-Size-Frequency (GDSF) family with **fractional attributed
+   bytes** over $U$:
 
-   $$\text{score}(e) = L + \frac{f_{\text{decayed}}(e) \cdot \text{cost}(e)}{\max(\text{unique\_bytes}(e),\, \text{size\_floor})}$$
+   $$\text{attributed\_bytes}(e) = \sum_{c \,\in\, C(e) \cap U} \frac{\text{len}(c)}{\text{refcount}_U(c)}$$
+
+   $$\text{score}(e) = L + \frac{f_{\text{decayed}}(e) \cdot \text{cost}(e)}{\max(\text{attributed\_bytes}(e),\, \text{size\_floor})}$$
 
    where $L$ is a monotonically increasing inflation clock updated to the
    evicted entry's score on each eviction (capturing recency),
-   $f_{\text{decayed}}(e)$ is the exponentially decayed access frequency,
-   $\text{cost}(e)$ reflects acquisition/rebuild cost, and
-   $\text{unique\_bytes}(e)$ is the physical byte sum of chunks in $U$ uniquely
-   referenced by $e$ (or currently attributable to $e$). Entries with the lowest
-   $\text{score}(e)$ are evicted first (breaking ties by `(last_used_at ASC,
-   created_at ASC, tree_digest ASC)`), decrementing reference counts over $U$
-   until `evictable_bytes <= budget` or Tier 3 is empty.
+   $f_{\text{decayed}}(e)$ is the exponentially decayed access frequency from
+   `usage`, and $\text{cost}(e)$ reflects `usage.acquisition_cost`. Using
+   fractional attributed bytes (recomputed dynamically as evictions decrement
+   $\text{refcount}_U(c)$ in $U$) avoids a subtle deduplication pathology: if
+   two large, nearly identical Tier 3 snapshots share 99% of their chunks in
+   $U$, a naive `unique_bytes` denominator would value both near `0` and cause
+   both to resist eviction with artificially huge scores; fractional
+   attribution divides shared Tier 3 chunk cost across the entries holding
+   them and smoothly shifts full weight to the remaining sibling once the first
+   is evicted. Entries with the lowest $\text{score}(e)$ are evicted first
+   (breaking ties by `(last_used_at ASC, created_at ASC, snapshot_id ASC)`),
+   decrementing $\text{refcount}_U(c)$ over $U$ (and freeing chunks whose
+   $\text{refcount}_U(c)$ hits `0`) until `evictable_bytes <= budget` or Tier 3
+   is empty.
 
 If Tier 1 pins and Tier 2 live `loom.lock` roots alone occupy more disk space
 than `budget`, `evictable_bytes` drops to `0` after draining Tier 3 and GC stops
@@ -1019,33 +1114,41 @@ repository will actually reclaim.
 #### Locking, Deletion Ordering, and Crash Safety
 
 GC coordinates with all readers and writers through RFC 0002's OS `flock` at
-`~/.loom/store/v1/lock`:
+`~/.loom/store/v1/lock` (following RFC 0002 / RFC 0003's lock discipline: read
+commands acquire `LOCK_SH` first, inspect `journal/` non-mutatingly, and never
+attempt in-place `LOCK_SH -> LOCK_EX` upgrades, instead releasing `LOCK_SH`
+before acquiring `LOCK_EX` and re-checking catalog state if recovery or a cold
+fetch is needed):
 
-- **Read commands** acquire a **shared** lock for the full duration of catalog
-  lookup and chunk materialization.
-- **Explicit `loom gc`** acquires an **exclusive** lock, ensuring zero active
-  readers can observe unlinked chunks and zero concurrent writers can race
-  reachability calculation.
+- **Read commands** acquire a **shared** lock (`LOCK_SH`) for the full duration
+  of catalog lookup and chunk materialization.
+- **Explicit `loom gc`** acquires an **exclusive** lock (`LOCK_EX`), ensuring
+  zero active readers can observe unlinked chunks and zero concurrent writers
+  can race reachability calculation.
 - **Strict delete-references-before-blobs ordering:**
-  1. Verify there are no unindexed `snapshots/*.meta` files, collect active
-     `journal/` roots, and verify `lockfile_roots` on disk.
+  1. Reconcile `snapshots/*.meta` (cleaning up verified stale `.meta` files for
+     catalog-present unpinned snapshots with no live `.loom-journal`, and
+     failing closed to `loom catalog rebuild` if any `.meta` file's
+     `snapshot_id` is missing from `catalog.sqlite`), collect active
+     `journal/*.loom-journal` roots, and verify `lockfile_roots` on disk.
   2. In a single SQLite transaction (`synchronous=FULL`), prune stale
-     `lockfile_roots` rows, delete evicted Tier 3 `recipe_cache` /
-     `recipe_cache_maps` and unnamed `snapshots` / `snapshot_maps` rows, and
-     delete unreachable `objects` (`Tree` and `ChunkMap`) along with their
-     `tree_edges` / `map_chunks` rows.
+     `lockfile_roots` rows, delete evicted Tier 3 `snapshots` rows (cascading
+     their `snapshot_maps` and `usage` rows), and delete unreachable `objects`
+     (`Tree` and `ChunkMap`) along with their `tree_edges`, `map_chunks`, and
+     `chunk_map_index` rows (so GC never leaks dangling `chunk_map_index`
+     references).
   3. **Only after** the SQLite commit succeeds, unlink the computed
      `SweepChunks` files from `chunks/xx/<blake3>` and remove orphaned temp
-     files in `tmp/` (safe because the exclusive lock guarantees no active
-     writer owns any file in `tmp/`).
+     files in `tmp/` (safe because `LOCK_EX` guarantees no active writer owns
+     any file in `tmp/`).
   - *Crash property:* If Loom is killed after step 2 but before step 3 finishes,
     the store remains 100% consistent: no committed root references any deleted
     chunk, and the next `loom gc` sweeps the remaining orphan chunk files.
 - **`loom gc --dry-run`:** Executes the exact same `lockfile_roots` check,
-  reachability query, and cost/frequency eviction simulation under a shared lock
+  reachability query, and cost/frequency eviction simulation under `LOCK_SH`
   without mutating SQLite or unlinking files, printing Tier 1 pins protected,
   Tier 2 live lockfile roots preserved (and stale lockfiles detected), Tier 3
-  entries slated for eviction, shared chunks kept, and exact reclaimable
+  snapshots slated for eviction, shared chunks kept, and exact reclaimable
   object/chunk counts and bytes.
 
 #### Opportunistic Bounded Auto-GC vs. Explicit `loom gc`
@@ -1054,57 +1157,87 @@ Because Tier 1 pins and Tier 2 live `loom.lock` roots are strictly protected,
 Loom enables **opportunistic bounded auto-GC out of the box** under the `20 GiB`
 default evictable budget (overridable or disableable in `~/.loom/config.toml`):
 
-- After committing a new entry, cache-populating commands (`loom lock`,
-  `loom fetch`, cold `loom checkout`, unnamed `loom ingest` / `loom sync`) check
-  the estimated `evictable_bytes` counter.
-- If `evictable_bytes` exceeds the **high-water mark** (`1.10 × budget`), Loom
-  attempts a **non-blocking** acquire of the exclusive store lock
-  (`try_lock_exclusive`).
-  - If another Loom process currently holds a shared or exclusive lock, auto-GC
-    skips cleanly without error or blocking delay.
-  - If acquired, auto-GC verifies `lockfile_roots` and runs a bounded Tier 3
-    sweep targeting the **low-water mark** (`0.90 × budget`, hysteresis avoiding
-    thrashing on every command), evicting Band A before Band B and unlinking
-    only newly orphaned chunks.
-- Explicit `loom gc` waits for the exclusive lock, prunes stale
-  `lockfile_roots`, sweeps all orphaned objects, chunks, and stale `tmp/` files
-  unconditionally, and accepts `--dry-run`, `--cache-budget <size>`, and
-  `--prune-cache` (evict all Tier 3 entries down to 0 bytes while preserving
-  every Tier 1 pin and Tier 2 live `loom.lock` root).
+- At the end of cache-populating mutators (`loom lock`, `loom fetch`, cold
+  `loom checkout` fetch phase, `loom ingest`, and `loom sync` *only after
+  post-swap `.loom-journal` deletion*), **reusing the mutator's already-held
+  `LOCK_EX`** (never opening a second file handle or calling
+  `try_lock_exclusive`, which would self-deadlock on the same process's lock),
+  Loom queries the fast in-DB Tier 3 logical byte sum
+  (`SUM(snapshots.logical_bytes)` over unpinned, unreferenced Tier 3 snapshots)
+  in `catalog.sqlite`.
+- If that Tier 3 sum exceeds the **high-water mark** (`1.10 × budget`), Loom
+  verifies `lockfile_roots`, computes exact physical `evictable_bytes` over $U$,
+  and—if physical `evictable_bytes` still exceeds the high-water mark—runs a
+  bounded Tier 3 sweep targeting the **low-water mark** (`0.90 × budget`,
+  hysteresis avoiding thrashing on every command), evicting Band A before Band
+  B and unlinking only newly orphaned chunks before releasing `LOCK_EX`.
+- Explicit `loom gc` acquires `LOCK_EX`, prunes stale `lockfile_roots`, sweeps
+  all orphaned objects, `chunk_map_index` entries, chunks, and stale `tmp/`
+  files unconditionally, and accepts `--dry-run`, `--cache-budget <size>`, and
+  `--prune-cache` (evict all Tier 3 snapshots down to 0 bytes while preserving
+  every Tier 1 pin, live `.loom-journal`, and Tier 2 live `loom.lock` root).
 
 ### 7. Unified CLI Surface Summary (*Tentative*)
 
 To keep Loom's workflow ergonomic and Cargo-like, RFCs 0002–0004 converge on a
 single unified verb set covering declarative resolution (`loom lock` /
-`loom fetch`), materialization (`loom checkout`), explicit durability
-(`loom pin` / `loom unpin`), inspection (`loom status` / `loom cache`), and
-collection (`loom gc`). Because verb ergonomics benefit from daily dogfooding,
-this surface is marked *tentative* for Stage 3 validation.
+`loom fetch`), local snapshotting and materialization (`loom ingest` /
+`loom sync` / `loom checkout`), explicit durability (`loom pin` / `loom unpin`),
+inspection and verification (`loom status` / `loom cache` / `loom verify`),
+recovery (`loom recover` / `loom catalog rebuild`), and collection (`loom gc`).
+Because verb ergonomics benefit from daily dogfooding, this surface is marked
+*tentative* for Stage 3 validation.
 
-#### Unified `loom checkout <ref>[:<subpath>] <target>` Resolution
+#### Flag Semantics for `loom lock`, `loom fetch`, and `loom checkout`
 
-`loom checkout` resolves `<ref>` in deterministic precedence order:
-
-1. **Local Tier 1 pin / tag name** (e.g., `acme-1.4.1-offline`, `exp-baseline`);
-2. **Local snapshot ID or raw `tree_digest`** (`snap_...`, `blake3:...`);
-3. **Artifact `<name>` in the current project's `loom.lock`** (located via
-   `--manifest <path>` or the current directory's `loom.toml` + `loom.lock`).
-
-When `<ref>` resolves through `loom.lock`, `loom checkout` verifies
-`recipe_digest` against `loom.toml`, registers/refreshes `lockfile_roots`
-(Tier 2), and auto-fetches on cache miss unless `--offline` is supplied (in
-which case it fails closed and points the user toward `loom pin` for guaranteed
-offline availability).
+- **`loom lock [--manifest <path>] [--artifact <name>] [--update]`:**
+  - Without `--update`, preserves already-locked artifacts in `loom.lock` whose
+    `recipe_digest` still matches `loom.toml` and resolves only added or
+    modified entries.
+  - `--update` forces re-fetching upstream sources and updating `loom.lock` for
+    selected artifacts even when `recipe_digest` is unchanged.
+  - `--artifact <name>` scopes resolution or `--update` to that single artifact
+    and merges its updated entry into `loom.lock`, preserving all other locked
+    artifacts verbatim.
+- **`loom fetch [--manifest <path>] [--artifact <name>] [--frozen]`:**
+  - Pre-populates `~/.loom/store` from `loom.lock` without writing a working
+    tree and durably upserts `lockfile_roots`.
+  - `--frozen` enforces Cargo-style lockfile strictness: refuses to proceed if
+    `loom.lock` is missing or drifted from `loom.toml` (i.e., would require
+    regenerating `loom.lock`).
+- **`loom checkout [--manifest <path>] [--offline] [--frozen] [--verify] <ref>[:<subpath>] <target>`:**
+  - Parses `<ref>[:<subpath>]` using RFC 0001's canonical grammar: explicit
+    prefixes (`blake3:`, `b3:`, `pin:`, `lock:`) consume the prefix plus
+    identifier/digest up to the **next** `:` (if any), with everything after
+    that second `:` parsed as `<subpath>`; unprefixed inputs split on the first
+    `:`. Both `ref:/subpath` and `ref:subpath` normalize identically.
+  - **Fail-closed pin-vs-`loom.lock` disambiguation:** Explicit prefixes
+    (`pin:<name>`, `lock:<name>`, `blake3:<hex>`, `b3:<hex>`, `snap_<ULID>`)
+    resolve directly to their namespace. When `--manifest <path>` is passed,
+    bare names resolve strictly against that lockfile. Otherwise, if a bare
+    `<ref>` matches **both** an active Tier 1 pin (`pins.state = 'active'`)
+    **and** an artifact in the current project's `loom.lock` pointing to
+    *different* `tree_digest`s, `loom checkout` **fails closed** with a clear
+    `miette` diagnostic instructing the user to pass `pin:<name>`,
+    `lock:<name>`, or `--manifest <path>`—never silently shadowing one with the
+    other.
+  - When `<ref>` resolves through `loom.lock`, `loom checkout` verifies
+    `recipe_digest` against `loom.toml` (honoring `--frozen`), durably upserts
+    `lockfile_roots` when inserting or changing the mapping, and auto-fetches
+    on cache miss unless `--offline` is supplied (in which case it fails closed
+    and points the user toward `loom pin` for guaranteed offline availability).
 
 | Command | Mutates Store? | Lock Mode | Purpose |
 | --- | --- | --- | --- |
-| `loom lock [--manifest <path>] [--artifact <name>] [--update]` | Yes (caches fetched trees + registers `lockfile_roots`) | Exclusive during commit | Resolve `loom.toml`, validate `platforms` portability facts, write `loom.lock`. |
-| `loom fetch [--manifest <path>] [--artifact <name>] [--frozen]` | Yes (on cache miss + registers `lockfile_roots`) | Shared on hit; exclusive on miss commit | Pre-populate `~/.loom/store` from `loom.lock` without writing a working tree. |
-| `loom checkout <ref>[:<subpath>] <target> [--offline] [--verify] [--manifest <path>]` | On miss + batched usage/`lockfile_roots` | Shared during checkout; exclusive on miss | Materialize pin, digest, or `loom.lock` artifact (or subtree) as independent files via RFC 0002 checkout. |
-| `loom pin <ref> [--name <tag>]` | Yes (writes `snapshots/<id>.meta`) | Exclusive | Promote any local or remote artifact into Tier 1 (never auto-evicted, `.meta`-backed). |
-| `loom unpin <name\|id>` | Yes (removes `snapshots/<id>.meta`) | Exclusive | Remove Tier 1 pin protection so `loom gc` may reclaim unique chunks (if not live in Tier 2). |
+| `loom lock [--manifest <path>] [--artifact <name>] [--update]` | Yes (commits `remote_recipe` snapshots + `lockfile_roots`) | Exclusive during commit (+ opportunistic auto-GC) | Resolve `loom.toml`, validate `platforms` portability facts, write/merge `loom.lock`. |
+| `loom fetch [--manifest <path>] [--artifact <name>] [--frozen]` | Yes (on miss + durable `lockfile_roots` upsert) | Shared on hit; exclusive on miss commit (+ opportunistic auto-GC) | Pre-populate `~/.loom/store` from `loom.lock` without writing a working tree. |
+| `loom checkout [--manifest <path>] [--offline] [--frozen] [--verify] <ref>[:<subpath>] <target>` | On miss + durable `lockfile_roots` upsert + advisory `usage` | Shared during checkout; exclusive on miss (+ opportunistic auto-GC) | Materialize pin, snapshot/digest, or `loom.lock` artifact (or subtree) as independent files via RFC 0002 checkout. |
+| `loom pin <ref> [--name <tag>]` | Yes (writes `snapshots/<id>.meta`) | Exclusive | Promote any local or remote snapshot into Tier 1 (never auto-evicted, `.meta`-backed). |
+| `loom unpin <name\|id>` | Yes (rewrites or removes `snapshots/<id>.meta`) | Exclusive | Remove Tier 1 pin protection so `loom gc` may reclaim unique chunks (if not live in Tier 2). |
 | `loom status` / `loom cache` | No | Shared | Display Tier 1 pins, Tier 2 live `loom.lock` workspaces, and Tier 3 cache with **logical/referenced** and **unique/reclaimable** bytes. |
-| `loom gc [--dry-run] [--cache-budget <size>] [--prune-cache]` | No (`--dry-run`) / Yes | Shared (`--dry-run`) / Exclusive | Verify `lockfile_roots`, evict over-budget Tier 3 entries (cost/frequency-aware, Band A before Band B), and sweep unreachable objects/chunks. |
+| `loom gc [--dry-run] [--cache-budget <size>] [--prune-cache]` | No (`--dry-run`) / Yes | Shared (`--dry-run`) / Exclusive | Reconcile `.meta` leftovers, verify `lockfile_roots`, evict over-budget Tier 3 snapshots (GDSF, Band A before Band B), and sweep unreachable objects, `chunk_map_index`, and chunks. |
+| `loom recover [--dry-run] [--op <uuid>] [--ack-manual <op-uuid>]` | Yes (completes/rolls back `journal/*.loom-journal`) | Shared (`--dry-run`) / Exclusive | Recover interrupted `loom sync` operations from `journal/*.loom-journal` (RFC 0003). |
+| `loom catalog rebuild` | Yes (rebuilds `catalog.sqlite`) | Exclusive | Reconstruct `catalog.sqlite` (`objects`, indexes including `chunk_map_index`, `snapshots`, `snapshot_maps`, `pins`) from `snapshots/*.meta` and live `journal/*.loom-journal` (RFC 0002). |
 
 ### 8. Forward Seams (Explicitly Preserved, Out of Scope for v1)
 
@@ -1181,7 +1314,10 @@ preserving two clean Phase 2/3 extension points:
 
 ### Why `lockfile_roots` Weak Pointers Beat `.loom-receipt` Checkout Leases
 
-An earlier Loom architecture (`03-design-spec.md` / `04-action-plan.md`)
+An earlier Loom prototype
+([03-design-spec.md](../per/0000-initial-architecture-review/original-gemini-exploration/03-design-spec.md)
+and
+[04-action-plan.md](../per/0000-initial-architecture-review/original-gemini-exploration/04-action-plan.md))
 modeled garbage collection around checkout leases: every `loom checkout` wrote a
 hidden `.loom-receipt` file into the target directory and registered its
 absolute path in the store database; `loom gc` then scanned registered paths and
@@ -1357,31 +1493,33 @@ real-use observation:
 
 ### Implementation Details to Settle During Stage 2
 
-- Exact SQLite DDL, primary keys, and indexes for `lockfile_roots`,
-  `recipe_cache`, `recipe_cache_maps`, and batched usage/`lockfile_roots`
-  flushing thresholds.
+- Exact SQLite DDL, indexes, and composite `(kind, digest)` foreign-key
+  constraints for `lockfile_roots` and `usage` (extending RFC 0002's unified
+  `snapshots` / `snapshot_maps` / `pins` schema) plus advisory `usage` batching
+  thresholds.
 - Exact default ceilings for decompression bomb protection
   (`max_compressed_bytes`, `max_uncompressed_bytes`, `max_expansion_ratio`,
   `max_entries`) and the CLI / `~/.loom/config.toml` override syntax.
 - Synchronous HTTP retry/backoff policy in `ureq`, proxy handling
   (`HTTPS_PROXY` / `NO_PROXY`), and non-secret authentication hooks (e.g.,
-  reading bearer tokens from environment variables or `.netrc` without ever
-  writing credentials into `loom.toml` or `loom.lock`).
+  reading bearer tokens from environment variables or `.netrc`—stripped on
+  cross-origin redirects—without ever writing credentials into `loom.toml` or
+  `loom.lock`).
 
 ### Questions Requiring Real-Use Observation in Stage 3
 
 - **Cost/frequency eviction weights:** Empirical tuning of the GDSF decay
   half-life, `size_floor`, and acquisition-cost weighting across mixed developer
   and CI workloads (small hot toolchains vs. large one-off datasets).
-- **Lock contention on opportunistic auto-GC:** Practical frequency of
-  `try_lock_exclusive` skipping opportunistic auto-GC sweeps under parallel CI
-  jobs or IDE tasks sharing one `~/.loom/store`, and whether a stale-skip
-  threshold should print a gentle reminder to run `loom gc`.
+- **Opportunistic auto-GC hysteresis and tail latency:** Observing whether the
+  `1.10 × budget` high-water / `0.90 × budget` low-water hysteresis and in-DB
+  Tier 3 `snapshots.logical_bytes` pre-check keep opportunistic auto-GC pauses
+  imperceptible at the end of cache-populating mutators under shared CI and
+  multi-repo developer workloads.
 - **Tentative CLI verb ergonomics:** Dogfooding validation of the unified
-  Cargo-style CLI vocabulary (`loom checkout` resolving pins/digests/`loom.lock`,
-  `loom pin` / `loom unpin`, `loom lock` / `loom fetch`, `loom status` /
-  `loom cache`), including ambiguity diagnostics when a Tier 1 pin name matches
-  an artifact name in `loom.lock`.
+  Cargo-style CLI vocabulary (`loom checkout` with explicit `pin:` / `lock:`
+  disambiguation, `loom pin` / `loom unpin`, `loom lock` / `loom fetch`,
+  `loom status` / `loom cache`, `loom recover`, and `loom catalog rebuild`).
 
 ## Future Possibilities
 

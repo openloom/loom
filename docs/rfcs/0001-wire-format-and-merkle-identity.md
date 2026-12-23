@@ -2,6 +2,7 @@
 stage: proposal
 axioms:
   - ax:logical-identity-over-physical-layout
+  - ax:independence-over-aliasing
   - ax:portability-and-reality-first
 ---
 
@@ -29,9 +30,10 @@ bytes across versions and projects. That promise collapses if the canonical
 representation of an artifact is fragile, monolithic, or entangled with how
 bytes happen to be sliced on disk.
 
-Loom's initial architecture exploration (`03-design-spec.md`) exposed three
-concrete failure modes in a naive manifest format. That prototype hashed a
-single monolithic `Manifest` struct serialized with `bincode`:
+Loom's initial architecture exploration
+([`03-design-spec.md`](../per/0000-initial-architecture-review/original-gemini-exploration/03-design-spec.md))
+exposed three concrete failure modes in a naive manifest format. That prototype
+hashed a single monolithic `Manifest` struct serialized with `bincode`:
 
 ```rust
 // Earlier prototype (rejected)
@@ -142,23 +144,31 @@ loom checkout llvm-19.1.1:/bin ./local-bin
 loom checkout llvm-19.1.1:bin ./local-bin
 ```
 
-Local tag and pin names forbid `:` so `<ref>[:<subpath>]` always splits
-unambiguously on the first `:`. To satisfy this checkout, Loom loads the root
-`Tree` for `llvm-19.1.1`, finds the `"bin"` entry in sorted order, loads
-`tree_bin_19_1_1`, and materializes `cc` and `clang`. The `Tree` objects for
-`include/`, `lib/`, and `share/` are never fetched, decoded, or walked.
+Identifier names (local pins, tags, and `loom.toml` artifact names) forbid `:`
+and reserved prefixes, while explicit prefixes (`blake3:`, `b3:`, `pin:`,
+`lock:`) consume through the next `:` before splitting an optional `:<subpath>`
+(for example, `blake3:<64-hex>:/bin` or `pin:llvm-19.1.1:bin`). To satisfy this
+checkout, Loom loads the root `Tree` for `llvm-19.1.1`, finds the `"bin"` entry
+in sorted order, loads `tree_bin_19_1_1`, and materializes `cc` and `clang`.
+The `Tree` objects for `include/`, `lib/`, and `share/` are never fetched,
+decoded, or walked.
 
 Subtree projection also illustrates why symlink safety is evaluated relative to
 the projected root. Canonical wire symlink targets use POSIX `/` separators
-exclusively (forbidding `\` on the wire), and Loom performs a purely lexical
-root-escape check paired with [RFC 0002](0002-local-store-and-materialization.md)'s
-no-follow checkout guarantee. In the example above, `bin/cc -> clang` stays
-inside `./local-bin`, so the subtree checkout succeeds. If instead `bin/cc`
-pointed to `../lib/clang/bin/clang`, that symlink would stay within the full
-toolchain root when checking out `llvm-19.1.1`, yet escape `./local-bin` when
-checking out `llvm-19.1.1:/bin`. Loom therefore enforces lexical root-escape
-checks against the actual root being projected and fails closed rather than
-creating an escaping link.
+exclusively (forbidding `\` on the wire), and Loom validates every symlink by
+resolving intermediate symlink components *within the projected `Tree`* (with
+cycle detection and a bounded hop limit), paired with
+[RFC 0002](0002-local-store-and-materialization.md)'s no-follow checkout
+guarantee. In the example above, `bin/cc -> clang` stays inside `./local-bin`,
+so the subtree checkout succeeds. If instead `bin/cc` pointed to
+`../lib/clang/bin/clang`, that symlink would stay within the full toolchain
+root when checking out `llvm-19.1.1`, yet escape `./local-bin` when checking
+out `llvm-19.1.1:/bin`; likewise, chained links such as `a/b/up -> ../..` plus
+`a/b/escape -> up/../../etc/passwd` would escape even though each target looks
+harmless lexically in isolation. Loom therefore resolves symlink chains against
+the actual root being projected, fails closed on any cycle or root escape, and
+rejects checking out a `<ref>[:<subpath>]` that resolves directly to a bare
+`Symlink` with no enclosing root.
 
 ### Layer 2: Separate `ChunkMap` Objects (Physical Reconstruction)
 
@@ -351,30 +361,74 @@ objects:
    never be interpreted as a `Tree` or `ChunkMap`, and deleting a raw chunk
    never deletes a metadata object.
 
-#### Textual Digest Representation and Subpath References
+#### Canonical Textual Digest, `snapshot_id`, Identifier Rules, and `<ref>[:<subpath>]` Grammar
 
-When displayed in CLI output, lockfiles, or diagnostics, digests are encoded as
-64 lowercase ASCII hexadecimal characters (`[0-9a-f]{64}`).
-
-Artifact references support optional subtree addressing in the form
-`<ref>[:<subpath>]`:
-
-- `<ref>` resolves to a root `TreeDigest` via a local pin/tag name (`loom pin`
-  or `--name`), a snapshot or tree digest, or an artifact name from the current
-  project's `loom.lock` (per [RFC 0002](0002-local-store-and-materialization.md)
-  and [RFC 0004](0004-declarative-recipes-and-retention.md)).
-- Tag and pin names MUST NOT contain `:` (just as 64-hex digests and
-  `loom.toml` artifact names do not), so `<ref>[:<subpath>]` always splits
-  unambiguously on the first `:`.
-- When `:<subpath>` is omitted, or when `<subpath>` is `/`, the target is the
-  root `Tree` itself.
-- Otherwise, an optional single leading `/` is stripped so `ref:/subpath` and
-  `ref:subpath` parse identically (for example, `llvm-19.1.1:/bin` and
-  `llvm-19.1.1:bin` both resolve to `["bin"]`). The remaining string is split
-  on `/` into path segments. Every segment MUST obey Tier A entry-name rules
-  (non-empty, not `.`, not `..`, no `\`, no NUL, valid UTF-8), rejecting empty
-  segments such as `//bin`, `bin//clang`, or trailing slashes rather than
-  silently collapsing them.
+1. **Canonical textual digest syntax:** Everywhere Loom emits a textual BLAKE3
+   digest—CLI output, `loom.lock` (`recipe_digest`, `tree_digest`,
+   `source.blake3`), `.loom-journal` integrity headers, and `.meta`
+   diagnostics—it MUST use `blake3:<64-lowercase-hex>`
+   (`^blake3:[0-9a-f]{64}$`). (Where `loom.lock` records an optional upstream
+   SHA-256 checksum, [RFC 0004](0004-declarative-recipes-and-retention.md) uses
+   the parallel `sha256:<64-lowercase-hex>` syntax.) CLI inputs accepting a
+   digest MUST accept:
+   - canonical `blake3:<64-hex>`,
+   - shorthand `b3:<64-hex>`,
+   - bare `<64-hex>`, and
+   - an unambiguous hex prefix of length `>= 8` hex characters (either prefixed
+     with `blake3:` / `b3:` or bare when unambiguous against stored digests and
+     identifiers).
+   Uppercase hex characters are accepted on CLI input and normalized to
+   lowercase internally.
+2. **Canonical `snapshot_id` format:** Every local or remote snapshot uses the
+   identifier format `snap_<26-UPPERCASE-ULID>` (matching
+   `^snap_[0-9A-HJKMNP-TV-Z]{26}$`, e.g., `snap_01J9K7P2M4N6Q8R0S2T4V6W8X0`)
+   consistently across the SQLite catalog, `snapshots/<snapshot_id>.meta`,
+   journals, and CLI output.
+3. **Unified identifier naming rules (pin/tag names and `loom.toml` artifact
+   names):** Local pin/tag names (`loom pin`, `--name`) and `loom.toml`
+   artifact names share one grammar:
+   - MUST match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (1 to 128 ASCII characters;
+     starts with an ASCII alphanumeric; forbids `:`, `/`, `\`, whitespace, and
+     leading `-`, `.`, or `_`).
+   - MUST NOT be a 64-character lowercase hexadecimal string
+     (`^[0-9a-f]{64}$`), preventing collisions with bare BLAKE3 digests.
+   - MUST NOT equal any reserved prefix (`blake3`, `b3`, `pin`, `lock`) and
+     MUST NOT start with `snap_` (reserving the `snapshot_id` namespace).
+4. **Prefix-aware `<ref>[:<subpath>]` parser:** Artifact references support
+   optional subtree addressing in the form `<ref>[:<subpath>]`, where `<ref>`
+   resolves to a root `TreeDigest` via a local pin/tag name, a `snapshot_id`, a
+   digest, or an artifact name in the current project's `loom.lock` (per
+   [RFC 0002](0002-local-store-and-materialization.md) and
+   [RFC 0004](0004-declarative-recipes-and-retention.md)). Because canonical
+   digests (`blake3:<hex>`) and explicit namespace qualifiers (`b3:<hex>`,
+   `pin:<name>`, `lock:<name>`) themselves contain `:`, parsing proceeds in two
+   explicit cases:
+   - **Prefixed `<ref>`:** If the input starts with `blake3:`, `b3:`, `pin:`,
+     or `lock:`, consume that prefix plus the following digest or identifier up
+     to the **next** `:` (if any); everything strictly after that second `:` is
+     `<subpath>`. For example, `blake3:5ed249c6...:/bin` parses as
+     `ref = blake3:5ed249c6...`, `subpath = /bin`, and `pin:llvm-19.1.1:bin`
+     parses as `ref = pin:llvm-19.1.1`, `subpath = bin`.
+   - **Unprefixed `<ref>`:** Otherwise, split on the **first** `:` (if any)
+     into `<ref>` and optional `<subpath>`.
+   - **Subpath normalization and validation:**
+     - When no `:` subpath separator is present, or when `<subpath>` is `/`,
+       the target is the root `Tree` itself.
+     - When a subpath separator `:` is present, `<subpath>` MUST NOT be empty
+       (reject `ref:`, `pin:foo:`, `blake3:<hex>:`).
+     - Otherwise, strip a single optional leading `/` so `ref:/subpath` and
+       `ref:subpath` parse identically (for example, `llvm-19.1.1:/bin` and
+       `llvm-19.1.1:bin` both resolve to `["bin"]`). Split the remainder on `/`
+       into path segments. Every segment MUST satisfy Tier A entry-name rules
+       (non-empty, not `.`, not `..`, no `\`, no NUL, valid UTF-8), rejecting
+       empty segments such as `//bin`, `bin//clang`, or trailing slashes rather
+       than silently collapsing them.
+5. **Cross-namespace disambiguation on `loom checkout`:** If an unprefixed
+   `<ref>` matches both an active Tier 1 pin and an artifact in the current
+   project's `loom.lock` pointing to different `TreeDigest`s, `loom checkout`
+   MUST fail closed and instruct the user to pass `pin:<name>` or `lock:<name>`
+   (or `--manifest <path>`, which scopes bare names to that lockfile) rather
+   than silently shadowing one with the other.
 
 ### 3. `Tree` Object (`kind = 1`)
 
@@ -424,14 +478,14 @@ TreeEntryPayload(3) :=                # Symlink
      is a decode error.
    - For `File` (`tag = 2`) with `size == 0`, `file_digest` MUST equal
      `BLAKE3(b"")`
-     (`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`).
+     (`blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`).
    - For `Symlink` (`tag = 3`), `target` MUST satisfy wire-level symlink
      validity in Section 6.
 4. **Canonical empty directory:** An empty directory is valid (`entry_count = 0`)
    and encodes to the exact 10-byte sequence:
    - Hex bytes: `4c4f4f4d010100000000` (`b"LOOM\x01\x01\x00\x00\x00\x00"`)
    - Canonical `tree_digest`:
-     `5ed249c62c8516083fa0070bec7109ef4f9ea99ac8cc77d2ca39d602215a5f89`
+     `blake3:5ed249c62c8516083fa0070bec7109ef4f9ea99ac8cc77d2ca39d602215a5f89`
 5. **DAG acyclicity and traversal depth:** Because `tree_digest` hashes child
    `tree_digest`s, a cycle requires a BLAKE3 collision. Nevertheless, recursive
    tree walkers MUST enforce a maximum nesting depth limit (settled in Stage 2)
@@ -447,12 +501,16 @@ object per path segment:
    - Load and strictly decode `Tree(current)`.
    - Locate `seg_i` via binary search over `entries` (valid because `entries`
      is strictly sorted by raw UTF-8 bytes).
-   - If absent, fail with `PathNotFound`.
+   - If absent, fail closed as a missing path.
    - If `i < k - 1`, the matched entry MUST be `Directory(child_digest)`; if it
      is a `File` or `Symlink`, fail closed (Loom does not follow symlinks while
      resolving `<ref>[:<subpath>]`). Set `current = child_digest`.
    - If `i == k - 1`, return the matched `TreeEntry` (a `Directory`, `File`, or
-     `Symlink`).
+     `Symlink`). Note that `loom checkout` MUST fail closed if the resolved
+     entry is a bare `Symlink`, because a single symlink has no enclosing
+     checkout root against which containment can be enforced (single-`File`
+     checkout is supported per
+     [RFC 0002](0002-local-store-and-materialization.md)).
 3. Sibling `Directory` entries not on `[seg_0, ..., seg_{k-1}]` MUST NOT be
    fetched or decoded during resolution or subtree materialization.
 
@@ -481,14 +539,22 @@ ChunkEntry :=
 
 #### Structural Invariants (Enforced on Decode)
 
-1. **Empty file canonical form:** If `size == 0`, then `chunk_count` MUST be
-   `0`, `chunks` MUST be empty, and `file_digest` MUST equal `BLAKE3(b"")`
-   (`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`).
+1. **Empty file canonical form and catalog exemption:** If `size == 0`, then
+   `chunk_count` MUST be `0`, `chunks` MUST be empty, and `file_digest` MUST
+   equal `BLAKE3(b"")`
+   (`blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`).
    For `profile_id = 1`, the canonical empty-file `ChunkMap` is 54 bytes:
    - Hex bytes:
      `4c4f4f4d0102af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f326200000000000000000100000000000000`
    - Canonical `map_digest`:
-     `6da0e27bf0c47f640efa68701ecf3ee49959ec27893e1bebcbef82bb8a2917f7`
+     `blake3:6da0e27bf0c47f640efa68701ecf3ee49959ec27893e1bebcbef82bb8a2917f7`
+
+   While this canonical 54-byte empty `ChunkMap` exists in the wire grammar for
+   completeness, empty files (`size == 0`, `BLAKE3(b"")`) have zero chunks and
+   are **exempt** from requiring a stored `ChunkMap` object or `snapshot_maps`
+   row in [RFC 0002](0002-local-store-and-materialization.md)'s catalog.
+   Materialization writes any `size == 0` file directly after verifying its
+   `file_digest` equals `BLAKE3(b"")`.
 2. **Non-empty file invariant:** If `size > 0`, then `chunk_count` MUST be
    `>= 1`.
 3. **Strictly positive chunk lengths:** Every `ChunkEntry.length` MUST satisfy
@@ -514,9 +580,10 @@ ChunkEntry :=
   in a store (for example, under `profile_id = 1` and a future `profile_id = 2`,
   or imported from peers using different profiles). Therefore:
   - Local snapshot records ([RFC 0002](0002-local-store-and-materialization.md))—
-    and the independent checksummed `snapshots/<id>.meta` exports written for
-    every Tier 1 explicit pin or named snapshot (`loom pin` / `--name`)—pin the
-    exact `map_digest` selected for each file, giving three-tier GC
+    and the independent checksummed `snapshots/<snapshot_id>.meta` exports
+    written for every Tier 1 explicit pin or named snapshot (`loom pin` /
+    `--name`)—pin the exact `map_digest` selected for each non-empty file
+    (empty files are exempt as noted above), giving three-tier GC
     ([RFC 0004](0004-declarative-recipes-and-retention.md)) an unambiguous
     reachability graph across Tier 1 explicit pins, Tier 2 live `loom.lock`
     roots, and Tier 3 budget-evictable caches:
@@ -563,7 +630,7 @@ to the byte.
 A registered FastCDC `ChunkProfile` MUST pin all of the following parameters:
 
 1. **Algorithm and version:** FastCDC `v2020` (normalized content-defined
-   chunking; baseline Rust implementation `fastcdc` `5.0.0` `v2020`).
+   chunking; baseline Rust implementation `fastcdc` (`v2020`)).
 2. **Normalization level:** `1` (`Normalization::Level1`).
 3. **Seed and Gear table:** `seed = 0` with an explicitly pinned 256-entry
    `[u64; 256]` Gear hash table. Implementations MUST NOT rely on runtime
@@ -576,11 +643,12 @@ A registered FastCDC `ChunkProfile` MUST pin all of the following parameters:
    `0 < min_size <= avg_size <= max_size <= u32::MAX`.
    - **Baseline candidate for `profile_id = 1`:** `min = 128 KiB` (`131,072`),
      `avg = 512 KiB` (`524,288`), `max = 2048 KiB` (`2,097,152`).
-   - **Freeze gate:** Per [RFC 0002](0002-local-store-and-materialization.md),
-     `profile_id = 1` is permanently frozen only after Phase 3 benchmarks
-     compare `64/256/1024`, `128/512/2048`, and `256/1024/4096` KiB across
-     real toolchains, dependency upgrades, incremental builds, and shifted
-     large binaries.
+   - **Freeze gate:** `profile_id = 1` is permanently frozen only after the
+     Stage 2 empirical benchmark suite
+     ([RFC 0002](0002-local-store-and-materialization.md) §6) compares
+     `64/256/1024`, `128/512/2048`, and `256/1024/4096` KiB across real
+     toolchains, dependency upgrades, incremental builds, and shifted large
+     binaries (required before Stage 3 `available`).
 6. **Single-chunk equivalence invariant:** Because FastCDC `v2020` never emits a
    cut before `min_size`, any file with `0 < size <= min_size` mathematically
    produces exactly one chunk spanning `[0..size)`. Bypassing `StreamCDC`'s
@@ -616,11 +684,17 @@ A registered FastCDC `ChunkProfile` MUST pin all of the following parameters:
 | POSIX / NTFS ACLs, `xattr`s, macOS FinderInfo / resource forks, NTFS ADS | **Excluded** | Host-specific and opaque; Class 2/3 metadata fails closed by default on `loom sync` while Class 1 kernel bookkeeping xattrs are ignored ([RFC 0003](0003-sync-and-crash-recovery.md)) |
 | FIFOs, sockets, block/char devices, non-symlink reparse points | **Excluded** | Non-portable special files; rejected fail-closed |
 
-On Unix ingest, a regular file's `executable` bit is `1` if the file is
-executable (`mode & 0o100 != 0` vs. `mode & 0o111 != 0` settled in Stage 2;
-`0o100` matches Git's convention), and `0` otherwise. On Unix checkout, files
-materialize as ordinary user-writable files with `0o755` (for `executable = 1`)
-or `0o644` (for `executable = 0`), subject to process umask (per RFC 0002).
+For both local Unix ingest ([RFC 0002](0002-local-store-and-materialization.md))
+and TAR/ZIP archive unpacking
+([RFC 0004](0004-declarative-recipes-and-retention.md)), a regular file's
+`executable` bit is frozen as `executable = (mode & 0o100) != 0` (the
+owner-execute bit, matching Git's convention), and `0` otherwise. Enforcing one
+rule across both local ingest and archive unpacking guarantees that
+`loom ingest` of an unpacked archive and `loom lock` of the same archive always
+produce identical `TreeDigest`s. On Unix checkout, files materialize as ordinary
+user-writable files with `0o755` (for `executable = 1`) or `0o644` (for
+`executable = 0`), subject to process umask (per
+[RFC 0002](0002-local-store-and-materialization.md)).
 
 #### Platform Compatibility Split: Tier A Storage Validity and Tier B Portability Checks
 
@@ -697,41 +771,78 @@ distinct layers:
    - `target` MUST be a relative path: it MUST NOT start with `'/'`, and MUST
      NOT start with a Windows drive designator (ASCII letter followed by `':'`,
      e.g., `C:foo` or `C:/foo`).
-2. **Root-relative lexical escape check (context-sensitive, enforced at ingest
-   and at projection relative to the projected root):**
-   - Starting from the symlink's parent directory depth `d >= 0` relative to the
-     root being ingested or checked out (e.g., `d = 0` for a symlink at the
-     root, `d = 1` for `bin/cc`), perform a **purely lexical** walk over the
-     `'/'`-separated components of `target`:
-     - Ignore empty or `"."` components during depth accounting (preserving
-       real-world relative targets such as `./clang` without silent rewriting).
-     - For `".."`, decrement `depth`; if `depth < 0` at **any** step, reject
-       immediately as a root escape.
-     - For any ordinary path component, increment `depth`.
-   - Checking `depth < 0` at every intermediate step (not only at the final
-     component) blocks links like `../../<checkout-dir-name>/foo` that briefly
-     escape above the root and re-enter.
-   - Because this check is purely lexical, it pairs with
+2. **Root-relative tree-resolved escape check (context-sensitive, enforced at
+   ingest and at projection relative to the projected root):**
+   - A purely lexical check per symlink in isolation is insufficient: a tree
+     containing `a/b/up -> ../..` (lexically depth `2 -> 0`, valid alone) and
+     `a/b/escape -> up/../../etc/passwd` (lexically `2 -> 3 -> 1`, valid alone)
+     resolves on the host OS to `../../etc/passwd`, escaping two levels above
+     the projected root.
+   - Therefore, during ingest (`loom ingest` / `loom lock`) and projection
+     (`loom checkout`), Loom validates every symlink by **resolving
+     intermediate symlink components within the projected `Tree`**:
+     - Start from the symlink's parent directory path relative to the projected
+       root (e.g., `[]` at the root, `["a", "b"]` for `a/b/escape`).
+     - Walk the `'/'`-separated components of `target` left to right:
+       - Ignore empty and `"."` components (preserving real-world relative
+         targets such as `./clang` on the wire without silent rewriting).
+       - For `".."`, pop one segment from the current path stack; if the stack
+         is already empty (`depth < 0` at **any** intermediate or final step),
+         fail closed immediately as a root escape.
+       - For an ordinary component `seg`, push `seg` onto the path stack and
+         look up the resulting path inside the projected `Tree`. If it resolves
+         to another `Symlink(next_target)`, increment a per-resolution hop
+         counter, enforce a bounded hop limit (e.g., 40 hops) and cycle
+         detection over active symlink expansions, and expand `next_target`
+         relative to that intermediate symlink's parent directory before
+         continuing with the remaining components of the original `target`.
+         Fail closed on any cycle, hop-limit overflow, or post-resolution root
+         escape.
+       - If the path resolves to a `Directory` or `File`, continue; if a
+         component does not exist in the projected `Tree` (a dangling relative
+         target, such as a symlink to a build-generated sibling), continue
+         lexically over the remaining components while still enforcing
+         `depth >= 0` at every step.
+   - This tree-resolved check pairs with
      [RFC 0002](0002-local-store-and-materialization.md)'s strict no-follow
-     checkout invariant: Loom creates symlinks without traversing intermediate
-     symlinks when materializing directories or files, preventing symlink
-     chaining from redirecting writes outside the checkout root. Relative
-     symlinks that stay within `depth >= 0` are permitted even if their target
-     path does not currently exist in the tree (e.g., a symlink to a
-     build-generated sibling).
+     (`O_NOFOLLOW`) checkout invariant so materialized writes never traverse
+     symlinks.
+3. **No bare single-symlink checkout:** If `<ref>[:<subpath>]` resolves
+   directly to a bare `Symlink` entry (rather than a `Directory` or `File`),
+   `loom checkout` MUST fail closed because a bare symlink has no enclosing
+   checkout root against which containment can be enforced.
+4. **Windows `CreateSymbolicLinkW` kind and target safety:** On Windows,
+   `CreateSymbolicLinkW` requires selecting file vs. directory symlink mode
+   (`SYMBOLIC_LINK_FLAG_DIRECTORY`). Windows checkouts resolve each symlink
+   target within the projected `Tree` to distinguish `Directory` from `File`
+   targets (failing closed on dangling targets where Win32 cannot safely create
+   an untyped symlink), translate `'/'` to `'\\'`, and validate target path
+   segments against Windows reserved device names and NTFS ADS (`:`); full
+   Windows projection rules are owned by
+   [RFC 0002](0002-local-store-and-materialization.md).
 
-### 7. Decode Error Taxonomy
+### 7. Behavioral Decode Error Guarantees
 
-Implementations MUST surface distinct, structured errors for wire violations so
-corruption, version skew, and trust-boundary rejections are never conflated:
+Decoders MUST fail closed and distinguish four classes of wire failure so
+storage corruption, format version skew, and hostile inputs are never conflated:
 
-- `InvalidMagic` / `UnsupportedVersion(u8)` / `UnknownKind(u8)`
-- `UnexpectedEof` / `TrailingBytes(usize)` / `AllocationLimitExceeded`
-- `InvalidUtf8` / `InvalidEntryName` / `UnsortedOrDuplicateEntry`
-- `InvalidEntryTag(u8)` / `InvalidExecutableFlag(u8)` / `InvalidSymlinkTarget`
-- `EmptyFileDigestMismatch` / `NonEmptyZeroChunks` / `ZeroLengthChunk`
-- `ChunkLengthOverflow` / `ChunkLengthSumMismatch` / `SingleChunkDigestMismatch`
-- `MaxTreeDepthExceeded`
+1. **Framing and version mismatch:** Invalid `LOOM` magic, unsupported wire
+   `version`, unknown or unexpected object `kind`, premature EOF, trailing
+   bytes after the final field, or length/count values exceeding remaining
+   bytes or anti-DoS decode bounds.
+2. **Entry and path invalidity (`Tree`):** Invalid UTF-8, Tier A entry-name
+   violations, non-strictly-sorted or duplicate sibling names, unknown entry
+   tags, `executable` values outside `{0, 1}`, invalid wire symlink targets, or
+   `Tree` nesting exceeding the configured depth limit.
+3. **Chunk layout inconsistency (`ChunkMap`):** Empty files with non-zero
+   `chunk_count` or a digest not equal to `BLAKE3(b"")`, non-empty files with
+   zero chunks, zero-length `ChunkEntry` values, `u64` length-sum overflow or
+   mismatch against `size`, or single-chunk `ChunkMap`s whose chunk digest does
+   not equal `file_digest`.
+4. **Projection and resolution rejections:** Symlink root escapes, symlink
+   cycles or hop-limit overflow, invalid `<ref>[:<subpath>]` syntax, missing
+   subpaths, or `<ref>[:<subpath>]` traversing an intermediate non-directory or
+   resolving directly to a bare `Symlink` on checkout.
 
 ### 8. Forward Seam for Richer Profiles (Without Altering v1 Identity)
 
@@ -739,7 +850,7 @@ The 6-byte `LOOM` v1 header reserves `kind = 3..=255` for future canonical
 object types while freezing `kind = 1` (`Tree`) and `kind = 2` (`ChunkMap`).
 
 This seam is intentionally designed for workloads whose semantics cannot fit
-inside portable `Tree` v1—most notably Phase 3 **OCI / Docker layer
+inside portable `Tree` v1—most notably future **OCI / Docker layer
 compatibility**. An OCI image layer is not a flattened portable directory: it
 is a tar *changeset* containing whiteout markers (`.wh.<name>`, `.wh..wh..opq`),
 full POSIX `uid`/`gid`/mode/timestamps/xattrs/hardlinks/device nodes, and
@@ -900,23 +1011,31 @@ like `linux-sdk:/usr/bin`) solves both problems simultaneously—mirroring how
 Bundler and Cargo record platform constraints in lockfiles without blocking
 cross-platform resolution.
 
-### POSIX `'/'` Wire Symlinks, Lexical Escape Checks, and `<ref>[:<subpath>]` Grammar
+### POSIX `'/'` Wire Symlinks, Tree-Resolved Escape Checks, and `<ref>[:<subpath>]` Grammar
 
 - **POSIX `'/'` separators on the wire:** Forbidding `'\\'` in canonical wire
   symlink targets eliminates cross-platform ambiguity without silently
-  rewriting targets on Unix; Windows checkouts translate `'/'` to `'\\'` at
-  projection time if symlink creation is supported.
-- **Purely lexical escape checking + no-follow checkout:** Checking root escape
-  lexically over `'/'`-separated target components works identically for full
-  roots and arbitrary `<ref>[:<subpath>]` projections without requiring full
-  graph resolution of sibling targets. Pairing it with
-  [RFC 0002](0002-local-store-and-materialization.md)'s no-follow checkout
-  guarantees that symlink chains cannot redirect materialized writes outside
-  the target directory.
-- **Forbidding `:` in tag/pin names:** Disallowing `:` in local tags and pin
-  names lets `<ref>[:<subpath>]` parse unambiguously on the first `:` without
-  quoting or escape sequences, while accepting both `ref:/subpath` and
-  `ref:subpath` equivalently matches user intuition from `git show` and `scp`.
+  rewriting targets on Unix; Windows checkouts resolve target kind against the
+  projected `Tree` and translate `'/'` to `'\\'` at projection time (per
+  [RFC 0002](0002-local-store-and-materialization.md)).
+- **Tree-resolved escape checking + no-follow checkout (over purely lexical
+  checking):** Purely lexical validation on each symlink in isolation misses
+  chained escapes such as `a/b/up -> ../..` paired with
+  `a/b/escape -> up/../../etc/passwd`, where each link stays at `depth >= 0`
+  individually yet resolves outside the projected root. Resolving intermediate
+  symlink components within the projected `Tree` (with cycle detection and a
+  bounded hop limit) closes symlink-chain escapes for both full roots and
+  arbitrary `<ref>[:<subpath>]` projections, and pairs with
+  [RFC 0002](0002-local-store-and-materialization.md)'s `O_NOFOLLOW` checkout
+  guarantee and bare single-symlink rejection.
+- **Unified identifier rules and prefix-aware `<ref>[:<subpath>]` parsing:**
+  Forbidding `:`, 64-hex lookalikes, `snap_*`, and reserved prefixes
+  (`blake3`, `b3`, `pin`, `lock`) in pin/tag names and `loom.toml` artifact
+  names allows canonical `blake3:<64-hex>` digests and explicit `pin:` /
+  `lock:` disambiguators to coexist with `:<subpath>` without quoting or
+  escaping—consuming reserved prefixes up to the second `:` while splitting
+  bare names on the first `:`, and treating `ref:/subpath` and `ref:subpath`
+  equivalently.
 
 ### Plain `BLAKE3(framed_bytes)` vs. BLAKE3 `derive_key` Domain Separation
 
@@ -938,8 +1057,8 @@ metadata objects because:
 
 Keeping the earlier `bincode` `Manifest` prototype would bake non-reproducible
 timestamps, chunker-coupled identities, and full-manifest subtree reads into
-Phase 1 storage before a single line of production code ships—forcing a
-breaking `v2` store migration as soon as lockfiles, subtree checkouts, or
+Loom's initial v1 storage before a single line of production code ships—forcing
+a breaking `v2` store migration as soon as lockfiles, subtree checkouts, or
 alternative chunkers arrive.
 
 ## Prior Art
@@ -974,22 +1093,25 @@ alternative chunkers arrive.
 
 ### Before Stage 2 (Design Steering — Load-Bearing for Freezing v1)
 
-None remaining. The four Stage 1 wire-format design questions—`profile_id: u32`
-append-only registry encoding, the three-stage Bundler/Cargo-style platform
-compatibility split, POSIX `'/'`-only wire symlink targets with lexical
-root-escape checks, and `<ref>[:<subpath>]` parsing with `:` forbidden in
-tag/pin names—are settled and promoted into the Reference-Level Explanation and
+None remaining. The Stage 1 wire-format design questions—`profile_id: u32`
+append-only registry encoding, canonical `blake3:<64-lowercase-hex>` digests
+and `snap_<26-UPPERCASE-ULID>` snapshot IDs, unified identifier rules and
+prefix-aware `<ref>[:<subpath>]` parsing, the frozen `mode & 0o100 != 0`
+executable-bit rule, the three-stage Bundler/Cargo-style platform compatibility
+split, and POSIX `'/'`-only wire symlink targets with tree-resolved escape
+checks—are settled and promoted into the Reference-Level Explanation and
 Rationale above.
 
-### During Stage 2 (Implementation Details)
+### During Stage 2 (Required Before Stage 3 `available`)
 
-- Final frozen `(min, avg, max)` bounds for `profile_id = 1`, determined by
-  [RFC 0002](0002-local-store-and-materialization.md)'s Phase 3 benchmark suite
-  across `64/256/1024`, `128/512/2048`, and `256/1024/4096` KiB.
-- Exact executable-bit extraction rule on Unix ingest (`mode & 0o100 != 0`
-  matching Git vs. `mode & 0o111 != 0`).
+- **Gate 1 — Final frozen `(min, avg, max)` bounds for `profile_id = 1`:**
+  Determined by the Stage 2 empirical benchmark suite
+  ([RFC 0002](0002-local-store-and-materialization.md) §6) across
+  `64/256/1024`, `128/512/2048`, and `256/1024/4096` KiB (safe to defer into
+  Stage 2 because `Tree` logical identity is decoupled from `profile_id`).
 - Exact anti-DoS decode caps (maximum single-object byte size, maximum
-  `entry_count` / `chunk_count`, and maximum `Tree` nesting depth).
+  `entry_count` / `chunk_count`, maximum `Tree` nesting depth, and final
+  symlink-resolution hop limit if tuned from the default 40).
 - Exact PRNG seed and fixture format for the cross-platform FastCDC v2020
   golden boundary test vectors.
 
@@ -1005,21 +1127,21 @@ Rationale above.
 
 ## Future Possibilities
 
-- **Remote publish and sync manifests (`kind >= 3`, Phase 2):** R2 and
-  Cargo-like registry backends will export individual canonical `Tree` and
-  `ChunkMap` objects alongside raw chunks, publishing a small signed or
-  content-addressed root + map-selection manifest last (never uploading SQLite).
-- **OCI / Docker layer changeset objects (`kind >= 3`, Phase 3):** A dedicated
-  object kind preserving tar header framing, whiteouts, POSIX metadata, and
-  `DiffID` commitments while reusing the same `ChunkMap`s and chunk store as
-  portable trees.
+- **Remote publish and sync manifests (`kind >= 3`):** R2 and Cargo-like
+  registry backends will export individual canonical `Tree` and `ChunkMap`
+  objects alongside raw chunks, publishing a small signed or content-addressed
+  root + map-selection manifest last (never uploading SQLite).
+- **OCI / Docker layer changeset objects (`kind >= 3`):** A dedicated object
+  kind preserving tar header framing, whiteouts, POSIX metadata, and `DiffID`
+  commitments while reusing the same `ChunkMap`s and chunk store as portable
+  trees.
 - **Format-aware `ChunkProfile`s (`profile_id >= 2`):** Specialized chunkers
   for executable sections, game assets, or database pages that improve byte
   deduplication without altering any `TreeDigest` or `loom.lock`.
-- **Derived offset indexes for userspace VFS (Phase 4):** Mounting the same
-  `Tree` and `ChunkMap` objects with locally derived prefix-sum offset indexes
-  to serve O(log N) byte-range reads without adding redundant offsets to the
-  canonical wire format.
+- **Derived offset indexes for userspace VFS:** Mounting the same `Tree` and
+  `ChunkMap` objects with locally derived prefix-sum offset indexes to serve
+  O(log N) byte-range reads without adding redundant offsets to the canonical
+  wire format.
 - **Wire format `version = 2`:** If Loom ever adopts a new hash primitive or
   wider structural fields, the `version: u8` header byte provides a clean
   upgrade path while `v1` decoders fail closed.
