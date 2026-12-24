@@ -1,0 +1,679 @@
+---
+/**
+ * Unified 4-step interactive architecture diagram over ONE running fixture:
+ * `llvm-19.1` -> `llvm-19.2` across two worktrees (`main/` and `fix-codegen/`).
+ *
+ * All four steps share the same three-column spatial layout
+ * (Roots & Worktrees | Trees & ChunkMaps | Shared Chunk Store) so objects keep
+ * stable positions as the reader steps through Lock -> Checkout -> Upgrade -> GC.
+ */
+const storyId = `loom-story-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<figure class="loom-story not-content" id={storyId} aria-label="Interactive walkthrough of Loom's four primitives">
+  <div class="loom-story-steps" role="tablist" aria-label="Lifecycle steps">
+    <button type="button" class="loom-step-tab" role="tab" data-step="1" aria-selected="true">
+      <span class="loom-step-num">1</span>
+      <span>Hash a directory</span>
+    </button>
+    <button type="button" class="loom-step-tab" role="tab" data-step="2" aria-selected="false">
+      <span class="loom-step-num">2</span>
+      <span>Check out &amp; edit</span>
+    </button>
+    <button type="button" class="loom-step-tab" role="tab" data-step="3" aria-selected="false">
+      <span class="loom-step-num">3</span>
+      <span>Upgrade to 19.2</span>
+    </button>
+    <button type="button" class="loom-step-tab" role="tab" data-step="4" aria-selected="false">
+      <span class="loom-step-num">4</span>
+      <span>Clean up safely</span>
+    </button>
+  </div>
+
+  <!-- Contextual inline controls for the active step -->
+  <div class="loom-story-bar" data-controls></div>
+
+  <!-- One stable SVG stage across all 4 steps -->
+  <svg
+    class="loom-svg loom-story-svg"
+    viewBox="0 0 920 388"
+    role="img"
+    aria-label="Loom architecture diagram showing worktrees, trees, chunk maps, and shared chunk store"
+    data-stage
+  ></svg>
+
+  <!-- One crisp takeaway sentence + step navigation -->
+  <div class="loom-story-foot">
+    <p class="loom-story-takeaway" data-takeaway aria-live="polite"></p>
+    <div class="loom-story-nav">
+      <button type="button" class="loom-nav-btn" data-prev>← Prev</button>
+      <button type="button" class="loom-nav-btn" data-next>Next →</button>
+    </div>
+  </div>
+</figure>
+
+<script define:vars={{ storyId }}>
+  (() => {
+    const root = document.getElementById(storyId);
+    if (!root) return;
+
+    const controlsEl = root.querySelector("[data-controls]");
+    const stageEl = root.querySelector("[data-stage]");
+    const takeawayEl = root.querySelector("[data-takeaway]");
+    const prevBtn = root.querySelector("[data-prev]");
+    const nextBtn = root.querySelector("[data-next]");
+
+    let step = 1;
+    // Step 2 interactive state
+    let matMode = "cow"; // "cow" | "copy" | "hardlink"
+    let editedA = false;
+    // Step 3 interactive state
+    let chunkMode = "fastcdc"; // "fastcdc" | "fixed"
+    let patchPos = 2; // 0..6 index inside the 8-block visual bar
+    // Step 4 interactive state (roots dropped to preview GC)
+    const dropped = new Set(["main"]);
+
+    function colHeaders(c1, c1Sub, c2, c2Sub, c3, c3Sub) {
+      return `
+        <g class="loom-svg-kicker">
+          <text x="16" y="22">${c1}</text>
+          <text x="326" y="22">${c2}</text>
+          <text x="646" y="22">${c3}</text>
+        </g>
+        <g class="loom-svg-subkicker">
+          <text x="16" y="39">${c1Sub}</text>
+          <text x="326" y="39">${c2Sub}</text>
+          <text x="646" y="39">${c3Sub}</text>
+        </g>
+        <g class="loom-svg-rule">
+          <path d="M 16 50 H 294 M 326 50 H 614 M 646 50 H 904" />
+        </g>
+      `;
+    }
+
+    function arrow(x1, y1, x2, y2, cls = "loom-svg-edge-accent") {
+      const mx = (x1 + x2) / 2;
+      const head =
+        x2 >= x1
+          ? `M ${x2 - 6} ${y2 - 4} L ${x2 + 1} ${y2} L ${x2 - 6} ${y2 + 4}`
+          : `M ${x2 + 6} ${y2 - 4} L ${x2 - 1} ${y2} L ${x2 + 6} ${y2 + 4}`;
+      return `
+        <path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" class="${cls}" fill="none" />
+        <path d="${head}" class="${cls}" fill="none" />
+      `;
+    }
+
+    function renderStep1() {
+      controlsEl.innerHTML = `
+        <span class="loom-bar-cmd"><code>$ loom lock</code> &nbsp;·&nbsp; hashes <code>llvm-19.1.tar.zst</code> into canonical trees and loose chunks</span>
+      `;
+
+      const svg = `
+        ${colHeaders(
+          "PROJECT INPUT",
+          "Committed in Git",
+          "LOGICAL IDENTITY",
+          "Portable across OS & archives",
+          "LOCAL CHUNK STORE",
+          "~/.loom/store/v1/chunks/ · 0444",
+        )}
+
+        <line x1="630" y1="62" x2="630" y2="352" class="loom-svg-boundary" stroke-dasharray="4 4" />
+        <text x="630" y="372" text-anchor="middle" class="loom-svg-boundary-label">
+          identity boundary: changing chunking never changes TreeDigest
+        </text>
+
+        <!-- Col 1: loom.toml -> loom.lock -->
+        <line x1="20" y1="76" x2="20" y2="148" class="loom-svg-rail-accent" />
+        <text x="32" y="92" class="loom-svg-node-title">loom.toml</text>
+        <text x="32" y="112" class="loom-svg-mono">[artifacts.llvm]</text>
+        <text x="32" y="130" class="loom-svg-muted">llvm-19.1.tar.zst</text>
+        <text x="32" y="146" class="loom-svg-muted">unzstd → untar</text>
+
+        <path d="M 120 156 V 190" class="loom-svg-edge" fill="none" />
+        <path d="M 116 184 L 120 191 L 124 184" class="loom-svg-edge" fill="none" />
+
+        <line x1="20" y1="204" x2="20" y2="278" class="loom-svg-rail-accent" />
+        <text x="32" y="220" class="loom-svg-node-title">loom.lock</text>
+        <text x="32" y="240" class="loom-svg-hash">tree = "blake3:a9f1…"</text>
+        <text x="32" y="258" class="loom-svg-muted">Same digest on macOS, Linux,</text>
+        <text x="32" y="274" class="loom-svg-muted">and Windows (tar.zst or zip)</text>
+
+        ${arrow(238, 236, 320, 102)}
+
+        <!-- Col 2: Root Tree + Child Tree (canonically sorted!) -->
+        <text x="326" y="86" class="loom-svg-node-title">Tree</text>
+        <text x="368" y="86" class="loom-svg-hash">a9f1…</text>
+        <text x="424" y="86" class="loom-svg-muted">llvm-19.1 root</text>
+
+        <line x1="330" y1="98" x2="330" y2="178" class="loom-svg-rail-accent" />
+        <text x="342" y="114" class="loom-svg-kind">link</text>
+        <text x="378" y="114" class="loom-svg-mono">cc → bin/clang</text>
+        <text x="518" y="114" class="loom-svg-muted">inline</text>
+
+        <text x="342" y="142" class="loom-svg-kind">file</text>
+        <text x="378" y="142" class="loom-svg-mono">limits.h</text>
+        <text x="466" y="142" class="loom-svg-hash">b6a7…</text>
+        <text x="530" y="142" class="loom-svg-muted">64 KiB</text>
+
+        <text x="342" y="170" class="loom-svg-kind">dir</text>
+        <text x="378" y="170" class="loom-svg-mono">bin/</text>
+        <text x="466" y="170" class="loom-svg-hash">Tree 3c8d…</text>
+
+        <path d="M 498 178 V 214" class="loom-svg-edge" fill="none" />
+        <path d="M 494 208 L 498 215 L 502 208" class="loom-svg-edge" fill="none" />
+
+        <text x="326" y="234" class="loom-svg-node-title">Tree</text>
+        <text x="368" y="234" class="loom-svg-hash">3c8d…</text>
+        <text x="424" y="234" class="loom-svg-muted">bin/</text>
+
+        <line x1="330" y1="246" x2="330" y2="294" class="loom-svg-rail-accent" />
+        <text x="342" y="264" class="loom-svg-kind">file</text>
+        <text x="378" y="264" class="loom-svg-mono">clang</text>
+        <text x="426" y="264" class="loom-svg-flag">+x</text>
+        <text x="466" y="264" class="loom-svg-hash">7e04…</text>
+        <text x="530" y="264" class="loom-svg-muted">48 MiB</text>
+        <text x="342" y="288" class="loom-svg-muted">sorted by UTF-8 name bytes, no mtimes</text>
+
+        <!-- Arrows across identity boundary -->
+        ${arrow(584, 138, 642, 130)}
+        ${arrow(584, 260, 642, 246, "loom-svg-edge-pin")}
+
+        <!-- Col 3: Chunk Store -->
+        <rect x="646" y="106" width="258" height="48" rx="4" class="loom-svg-blob-single" />
+        <text x="660" y="126" class="loom-svg-mono-strong">b6/b6a7c75a…</text>
+        <text x="890" y="126" text-anchor="end" class="loom-svg-muted">64 KiB</text>
+        <text x="660" y="144" class="loom-svg-muted">≤ 128 KiB: 1 blob, clones directly via CoW</text>
+
+        <rect x="646" y="198" width="258" height="110" rx="4" class="loom-svg-blob-multi" />
+        <text x="660" y="218" class="loom-svg-mono-strong">ChunkMap · 96 FastCDC chunks</text>
+        <text x="660" y="238" class="loom-svg-mono">c102…  d49a…  e31f…  …  f811…</text>
+        <g transform="translate(660, 250)">
+          <rect x="0" y="0" width="22" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="25" y="0" width="34" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="62" y="0" width="26" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="91" y="0" width="38" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="132" y="0" width="24" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="159" y="0" width="32" height="14" rx="2" class="loom-cdc-reused" />
+          <rect x="194" y="0" width="36" height="14" rx="2" class="loom-cdc-reused" />
+        </g>
+        <text x="660" y="294" class="loom-svg-muted">Local ChunkMap stays out of TreeDigest</text>
+      `;
+
+      stageEl.innerHTML = svg;
+      takeawayEl.innerHTML =
+        "Every directory hashes down to one portable <code>TreeDigest</code>. Files over <code>128 KiB</code> split into local FastCDC chunks without leaking chunking choices into <code>loom.lock</code>.";
+    }
+
+    function renderStep2() {
+      controlsEl.innerHTML = `
+        <div class="loom-story-ctrl-row">
+          <div class="loom-control-group" role="group" aria-label="Checkout mode">
+            <button type="button" class="loom-seg-btn" data-mat="cow" aria-pressed="${matMode === "cow"}">CoW clone (APFS / XFS / ReFS)</button>
+            <button type="button" class="loom-seg-btn" data-mat="copy" aria-pressed="${matMode === "copy"}">Verified copy (ext4 / NTFS)</button>
+            <button type="button" class="loom-seg-btn" data-mat="hardlink" data-danger="true" aria-pressed="${matMode === "hardlink"}">Hardlink (rejected)</button>
+          </div>
+          <button type="button" class="loom-action-btn" data-toggle-edit aria-pressed="${editedA}">
+            ${editedA ? "Undo edit in fix-codegen/" : "Edit fix-codegen/limits.h"}
+          </button>
+        </div>
+      `;
+
+      const bad = matMode === "hardlink" && editedA;
+      const aChanged = editedA;
+      const mainRail = bad ? "loom-svg-rail-danger" : "loom-svg-rail-accent";
+      const fixRail = bad
+        ? "loom-svg-rail-danger"
+        : aChanged
+          ? "loom-svg-rail-warn"
+          : "loom-svg-rail-accent";
+      const storeBlobClass = bad ? "loom-svg-blob-danger" : "loom-svg-blob-single";
+
+      const mainVal = bad ? "#define MAX 999  (corrupted!)" : "#define MAX 320";
+      const fixVal = aChanged ? "#define MAX 999" : "#define MAX 320";
+      const storeVal = bad ? "digest mismatch! (corrupted)" : "b6/b6a7c75a… · BLAKE3 ok";
+      const mainInode = matMode === "hardlink" ? "inode #4091 (same!)" : "inode #8102";
+      const fixInode = matMode === "hardlink" ? "inode #4091 (same!)" : "inode #8103";
+
+      let extentBlock = "";
+      if (matMode === "cow") {
+        if (editedA) {
+          extentBlock = `
+            <text x="646" y="218" class="loom-svg-kicker">PHYSICAL EXTENTS (LIMITS.H)</text>
+            <rect x="646" y="232" width="258" height="32" rx="3" class="loom-svg-blob-single" />
+            <text x="658" y="252" class="loom-svg-mono">extent #1 · Store + main/ (64 KiB)</text>
+            <rect x="646" y="274" width="258" height="32" rx="3" class="loom-svg-blob-evictable" />
+            <text x="658" y="294" class="loom-svg-mono">extent #2 · fix-codegen/ (64 KiB)</text>
+            <text x="646" y="330" class="loom-svg-muted">OS allocates new blocks only when edited</text>
+          `;
+        } else {
+          extentBlock = `
+            <text x="646" y="218" class="loom-svg-kicker">PHYSICAL EXTENTS (LIMITS.H)</text>
+            <rect x="646" y="232" width="258" height="38" rx="3" class="loom-svg-blob-single" />
+            <text x="658" y="255" class="loom-svg-mono">extent #1 · shared by all 3 paths (64 KiB)</text>
+            <text x="646" y="294" class="loom-svg-muted">Zero extra disk until a worktree writes</text>
+          `;
+        }
+      } else if (matMode === "copy") {
+        extentBlock = `
+          <text x="646" y="218" class="loom-svg-kicker">PHYSICAL EXTENTS (LIMITS.H)</text>
+          <rect x="646" y="232" width="258" height="26" rx="3" class="loom-svg-blob-single" />
+          <text x="658" y="249" class="loom-svg-mono">extent #1 · Store (64 KiB)</text>
+          <rect x="646" y="264" width="258" height="26" rx="3" class="loom-svg-blob-single" />
+          <text x="658" y="281" class="loom-svg-mono">extent #2 · main/ copy (64 KiB)</text>
+          <rect x="646" y="296" width="258" height="26" rx="3" class="${editedA ? "loom-svg-blob-evictable" : "loom-svg-blob-single"}" />
+          <text x="658" y="313" class="loom-svg-mono">extent #3 · fix-codegen/ copy (64 KiB)</text>
+        `;
+      } else {
+        extentBlock = `
+          <text x="646" y="218" class="loom-svg-kicker">PHYSICAL INODE (HARDLINK)</text>
+          <rect x="646" y="232" width="258" height="44" rx="3" class="${bad ? "loom-svg-blob-danger" : "loom-svg-blob-evictable"}" />
+          <text x="658" y="252" class="loom-svg-mono-strong">One shared inode #4091</text>
+          <text x="658" y="268" class="${bad ? "loom-svg-danger-label" : "loom-svg-muted"}">
+            ${bad ? "Store + main/ + fix-codegen/ all mutated!" : "All 3 paths alias the same bytes & mode"}
+          </text>
+        `;
+      }
+
+      const svg = `
+        ${colHeaders(
+          "ORDINARY WORKTREES",
+          "Writable files · no daemon",
+          "CHECKED-OUT FROM TREE",
+          "Same Tree a9f1…",
+          "SHARED CHUNK STORE",
+          "Authoritative 0444 blobs",
+        )}
+
+        <!-- Col 1: Two worktrees -->
+        <line x1="20" y1="78" x2="20" y2="168" class="${mainRail}" />
+        <text x="32" y="94" class="loom-svg-node-title">main/.tools/llvm/</text>
+        <text x="32" y="116" class="loom-svg-mono">limits.h</text>
+        <text x="110" y="116" class="${bad ? "loom-svg-danger-label" : "loom-svg-muted"}">${mainVal}</text>
+        <text x="32" y="138" class="loom-svg-mono">bin/clang</text>
+        <text x="110" y="138" class="loom-svg-muted">48 MiB assembled</text>
+        <text x="32" y="160" class="loom-svg-muted">${mainInode}</text>
+
+        <line x1="20" y1="206" x2="20" y2="298" class="${fixRail}" />
+        <text x="32" y="222" class="loom-svg-node-title">fix-codegen/.tools/llvm/</text>
+        <text x="32" y="244" class="loom-svg-mono">limits.h</text>
+        <text x="110" y="244" class="${bad ? "loom-svg-danger-label" : aChanged ? "loom-svg-warn-small" : "loom-svg-muted"}">${fixVal}</text>
+        <text x="32" y="266" class="loom-svg-mono">bin/clang</text>
+        <text x="110" y="266" class="loom-svg-muted">48 MiB assembled</text>
+        <text x="32" y="288" class="loom-svg-muted">${fixInode}</text>
+
+        <!-- Arrows: Tree -> Worktrees (materialized left) -->
+        ${arrow(320, 146, 266, 118, bad ? "loom-svg-edge-danger" : "loom-svg-edge-accent")}
+        ${arrow(320, 174, 266, 240, bad ? "loom-svg-edge-danger" : aChanged ? "loom-svg-edge-warn" : "loom-svg-edge-accent")}
+
+        <!-- Col 2: Tree a9f1... -->
+        <text x="326" y="128" class="loom-svg-node-title">Tree</text>
+        <text x="368" y="128" class="loom-svg-hash">a9f1…</text>
+        <text x="424" y="128" class="loom-svg-muted">llvm-19.1</text>
+        <line x1="330" y1="140" x2="330" y2="210" class="loom-svg-rail-accent" />
+        <text x="342" y="158" class="loom-svg-mono">limits.h</text>
+        <text x="434" y="158" class="loom-svg-hash">b6a7…</text>
+        <text x="498" y="158" class="loom-svg-muted">64 KiB</text>
+        <text x="342" y="184" class="loom-svg-mono">bin/clang</text>
+        <text x="434" y="184" class="loom-svg-hash">7e04…</text>
+        <text x="498" y="184" class="loom-svg-muted">48 MiB</text>
+        <text x="342" y="206" class="loom-svg-muted">no .loom-receipt dropped in worktree</text>
+
+        ${arrow(584, 152, 642, 130, bad ? "loom-svg-edge-danger" : "loom-svg-edge-accent")}
+
+        <!-- Col 3: Store blob + extents -->
+        <rect x="646" y="102" width="258" height="58" rx="4" class="${storeBlobClass}" />
+        <text x="660" y="124" class="loom-svg-mono-strong">${storeVal}</text>
+        <text x="660" y="144" class="loom-svg-muted">inode #4091 · mode 0444</text>
+
+        ${extentBlock}
+      `;
+
+      stageEl.innerHTML = svg;
+
+      if (matMode === "hardlink") {
+        takeawayEl.innerHTML = editedA
+          ? "<strong>Why Loom refuses hardlinks:</strong> one edit in <code>fix-codegen/</code> silently rewrote both <code>main/</code> and <code>~/.loom/store</code> because all three share inode <code>#4091</code>."
+          : "Hardlinks look free before anyone writes. Click <strong>Edit fix-codegen/limits.h</strong> to see why sharing an inode corrupts sibling worktrees and the store.";
+      } else if (matMode === "cow") {
+        takeawayEl.innerHTML = editedA
+          ? "On APFS, XFS, and ReFS, editing <code>fix-codegen/limits.h</code> splits only that file into a private extent. <code>main/</code> and the store keep sharing the untouched blocks."
+          : "Both worktrees get separate inodes sharing one <code>64 KiB</code> physical extent. Click <strong>Edit fix-codegen/limits.h</strong> to watch copy-on-write isolate the change.";
+      } else {
+        takeawayEl.innerHTML =
+          "On filesystems without cloning (ext4, NTFS), Loom streams BLAKE3-verified copies automatically. Every worktree stays completely isolated.";
+      }
+
+      controlsEl.querySelectorAll("[data-mat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          matMode = btn.dataset.mat;
+          render();
+        });
+      });
+      controlsEl.querySelector("[data-toggle-edit]").addEventListener("click", () => {
+        editedA = !editedA;
+        render();
+      });
+    }
+
+    function renderStep3() {
+      const patchMiB = ((patchPos + 0.5) * 6).toFixed(0);
+      controlsEl.innerHTML = `
+        <div class="loom-story-ctrl-row">
+          <div class="loom-control-group" role="group" aria-label="Chunking strategy">
+            <button type="button" class="loom-seg-btn" data-cmode="fastcdc" aria-pressed="${chunkMode === "fastcdc"}">FastCDC (Loom)</button>
+            <button type="button" class="loom-seg-btn" data-cmode="fixed" data-danger="true" aria-pressed="${chunkMode === "fixed"}">Fixed-size chunks</button>
+          </div>
+          <label class="loom-slider-label">
+            <span>+2 KiB patch in <code>bin/clang</code> at <strong>${patchMiB} MiB</strong></span>
+            <input type="range" min="0" max="6" step="1" value="${patchPos}" data-patch-slider aria-label="Patch position inside bin/clang" />
+          </label>
+        </div>
+      `;
+
+      const widths = chunkMode === "fastcdc"
+        ? [24, 34, 28, 36, 26, 34, 30, 34] // sum 246
+        : [30, 30, 30, 30, 30, 30, 30, 36]; // sum 246
+      const gap = 2;
+      const sx = 656;
+      const segs = [];
+      let cx = sx;
+      for (const w of widths) {
+        segs.push({ x: cx, w });
+        cx += w;
+      }
+
+      const isFast = chunkMode === "fastcdc";
+      const changed = new Set(
+        isFast
+          ? [patchPos, Math.min(patchPos + 1, 7)]
+          : Array.from({ length: 8 - patchPos }, (_, k) => patchPos + k),
+      );
+      const newMiB = isFast ? "1.3 MiB" : `${(8 - patchPos) * 6} MiB`;
+      const reusePct = isFast ? "97%" : `${Math.round((patchPos / 8) * 100)}%`;
+
+      const v1Bars = segs
+        .map((s, i) => `<rect x="${s.x}" y="198" width="${s.w - gap}" height="18" rx="2" class="${changed.has(i) ? "loom-cdc-base" : "loom-cdc-reused"}" />`)
+        .join("");
+
+      const v2Bars = segs
+        .map((s, i) => {
+          const isChg = changed.has(i);
+          const shift = !isFast && isChg ? 4 : 0;
+          const x = Math.min(s.x + shift, sx + 246 - 14);
+          const w = Math.max(12, Math.min(s.w - gap, sx + 246 - gap - x));
+          const link = !isChg
+            ? `<line x1="${s.x + (s.w - gap) / 2}" y1="216" x2="${s.x + (s.w - gap) / 2}" y2="238" class="loom-cdc-link" />`
+            : "";
+          const cls = !isChg
+            ? "loom-cdc-reused"
+            : isFast
+              ? "loom-cdc-changed-local"
+              : "loom-cdc-changed-bad";
+          return `${link}<rect x="${x}" y="238" width="${w}" height="18" rx="2" class="${cls}" />`;
+        })
+        .join("");
+
+      const resyncIdx = patchPos + 2;
+      const resyncMark = isFast && resyncIdx < segs.length
+        ? `<line x1="${segs[resyncIdx].x - 1}" y1="194" x2="${segs[resyncIdx].x - 1}" y2="262" class="loom-svg-edge-accent" stroke-dasharray="3 3" />
+           <text x="${segs[resyncIdx].x}" y="278" text-anchor="${resyncIdx > 5 ? "end" : "start"}" class="loom-svg-accent-small">resyncs here</text>`
+        : !isFast
+          ? `<text x="656" y="278" class="loom-svg-danger-label">every chunk after the patch shifted</text>`
+          : "";
+
+      const svg = `
+        ${colHeaders(
+          "TWO WORKTREES",
+          "Different locked versions",
+          "TWO TREES IN CATALOG",
+          "Both share unchanged entries",
+          "ONE SHARED CHUNK STORE",
+          `${newMiB} added for 19.2 · ${reusePct} reused`,
+        )}
+
+        <!-- Col 1: main (19.1) & fix-codegen (19.2) -->
+        <line x1="20" y1="86" x2="20" y2="144" class="loom-svg-rail-accent" />
+        <text x="32" y="104" class="loom-svg-node-title">main/loom.lock</text>
+        <text x="32" y="124" class="loom-svg-hash">llvm-19.1 → a9f1…</text>
+        <text x="32" y="142" class="loom-svg-muted">unchanged</text>
+
+        <line x1="20" y1="210" x2="20" y2="274" class="loom-svg-rail-pin" />
+        <text x="32" y="228" class="loom-svg-node-title">fix-codegen/loom.lock</text>
+        <text x="32" y="248" class="loom-svg-hash">llvm-19.2 → c4d8…</text>
+        <text x="32" y="266" class="loom-svg-muted">+2 KiB patched in bin/clang</text>
+
+        ${arrow(220, 118, 320, 112)}
+        ${arrow(220, 242, 320, 242, "loom-svg-edge-pin")}
+
+        <!-- Col 2: Tree 19.1 and Tree 19.2 -->
+        <text x="326" y="100" class="loom-svg-node-title">Tree a9f1…</text>
+        <text x="434" y="100" class="loom-svg-muted">llvm-19.1</text>
+        <line x1="330" y1="112" x2="330" y2="164" class="loom-svg-rail-accent" />
+        <text x="342" y="130" class="loom-svg-mono">limits.h</text>
+        <text x="438" y="130" class="loom-svg-hash">b6a7…</text>
+        <text x="342" y="154" class="loom-svg-mono">bin/clang</text>
+        <text x="438" y="154" class="loom-svg-hash">7e04…</text>
+
+        <text x="326" y="228" class="loom-svg-node-title">Tree c4d8…</text>
+        <text x="434" y="228" class="loom-svg-muted">llvm-19.2</text>
+        <line x1="330" y1="240" x2="330" y2="294" class="loom-svg-rail-pin" />
+        <text x="342" y="258" class="loom-svg-mono">limits.h</text>
+        <text x="438" y="258" class="loom-svg-hash">b6a7…</text>
+        <text x="504" y="258" class="loom-svg-muted">same</text>
+        <text x="342" y="282" class="loom-svg-mono">bin/clang</text>
+        <text x="438" y="282" class="loom-svg-warn-small">9b21…</text>
+        <text x="504" y="282" class="loom-svg-muted">new</text>
+
+        <!-- Arrows converging into shared blobs -->
+        ${arrow(544, 126, 642, 118)}
+        ${arrow(544, 254, 642, 132)}
+        ${arrow(544, 150, 642, 206)}
+        ${arrow(544, 278, 642, 246, isFast ? "loom-svg-edge-warn" : "loom-svg-edge-danger")}
+
+        <!-- Col 3: Shared limits.h + bin/clang v1/v2 chunks -->
+        <rect x="646" y="96" width="258" height="46" rx="4" class="loom-svg-blob-single" />
+        <text x="660" y="116" class="loom-svg-mono-strong">b6/b6a7c75a… (limits.h)</text>
+        <text x="660" y="133" class="loom-svg-muted">Stored once · shared by 19.1 &amp; 19.2</text>
+
+        <text x="646" y="182" class="loom-svg-kicker">BIN/CLANG CHUNKS (19.1 / 19.2)</text>
+        ${v1Bars}
+        ${v2Bars}
+        ${resyncMark}
+
+        <text x="646" y="318" class="${isFast ? "loom-svg-accent-label" : "loom-svg-danger-label"}">
+          Added on disk: ${newMiB} of 48 MiB (${reusePct} reused)
+        </text>
+      `;
+
+      stageEl.innerHTML = svg;
+      takeawayEl.innerHTML = isFast
+        ? "Upgrading <code>fix-codegen</code> to <code>llvm-19.2</code> stores only <code>1.3 MiB</code> of new FastCDC chunks. Unchanged files and 95%+ of <code>bin/clang</code> are shared with <code>main/</code>."
+        : "With fixed-size chunks, inserting <code>+2 KiB</code> shifts every later boundary and forces Loom to store <code>" + newMiB + "</code> again. Switch back to <strong>FastCDC</strong> to compare.";
+
+      controlsEl.querySelectorAll("[data-cmode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          chunkMode = btn.dataset.cmode;
+          render();
+        });
+      });
+      controlsEl.querySelector("[data-patch-slider]").addEventListener("input", (e) => {
+        patchPos = Number(e.target.value);
+        render();
+      });
+    }
+
+    function renderStep4() {
+      const roots = [
+        { id: "pin", label: "pin:llvm-19.1", tier: "Tier 1 pin" },
+        { id: "main", label: "main/loom.lock", tier: "Tier 2 workspace" },
+        { id: "fix", label: "fix-codegen/loom.lock", tier: "Tier 2 workspace" },
+        { id: "cache", label: "old-download", tier: "Tier 3 cache" },
+      ];
+
+      // Disjoint chunk buckets in this store (sum = 51.3 MiB)
+      const buckets = [
+        { id: "shared", label: "Shared 19.1 & 19.2", mib: 46.7, holders: ["pin", "main", "fix"], y: 84 },
+        { id: "only191", label: "19.1-only delta", mib: 1.3, holders: ["pin", "main"], y: 158 },
+        { id: "only192", label: "19.2-only delta", mib: 1.3, holders: ["fix"], y: 232 },
+        { id: "cacheOnly", label: "Cache-only chunks", mib: 2.0, holders: ["cache"], y: 306 },
+      ];
+
+      const isElig = (b) => b.holders.every((h) => dropped.has(h));
+      const eligMiB = buckets.filter(isElig).reduce((s, b) => s + b.mib, 0);
+
+      controlsEl.innerHTML = `
+        <div class="loom-story-ctrl-row">
+          <span class="loom-control-label">Preview dropping roots:</span>
+          <div class="loom-control-group">
+            ${roots
+              .map(
+                (r) => `
+                <label class="loom-inline-check">
+                  <input type="checkbox" data-drop="${r.id}" ${dropped.has(r.id) ? "checked" : ""} />
+                  <span>${r.label}</span>
+                </label>`,
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+
+      const pinDim = dropped.has("pin");
+      const mainDim = dropped.has("main");
+      const fixDim = dropped.has("fix");
+      const cacheDim = dropped.has("cache");
+
+      const rootRow = (y, railCls, tierText, name, dim) => `
+        <g opacity="${dim ? "0.42" : "1"}">
+          <line x1="20" y1="${y}" x2="20" y2="${y + 42}" class="${railCls}" />
+          <text x="32" y="${y + 14}" class="loom-svg-kicker">${tierText}</text>
+          <text x="32" y="${y + 34}" class="loom-svg-mono-strong" text-decoration="${dim ? "line-through" : "none"}">${name}</text>
+        </g>
+      `;
+
+      const bucketSvg = buckets
+        .map((b) => {
+          const elig = isElig(b);
+          const cls = elig
+            ? "loom-svg-blob-evictable"
+            : b.id === "cacheOnly"
+              ? "loom-svg-blob-cache"
+              : "loom-svg-blob-single";
+          const status = elig
+            ? "Eligible for loom gc"
+            : `Kept by ${b.holders.filter((h) => !dropped.has(h)).join(", ")}`;
+          return `
+            <rect x="646" y="${b.y}" width="258" height="52" rx="4" class="${cls}" ${elig ? 'stroke-dasharray="4 3"' : ""} />
+            <text x="660" y="${b.y + 21}" class="loom-svg-mono-strong">${b.label}</text>
+            <text x="890" y="${b.y + 21}" text-anchor="end" class="loom-svg-muted">${b.mib.toFixed(1)} MiB</text>
+            <text x="660" y="${b.y + 39}" class="${elig ? "loom-svg-warn-small" : "loom-svg-muted"}">${status}</text>
+          `;
+        })
+        .join("");
+
+      const t191Alive = !pinDim || !mainDim;
+      const t192Alive = !fixDim;
+
+      const svg = `
+        ${colHeaders(
+          "ROOTS (THREE TIERS)",
+          "Check roots above to drop",
+          "TREES IN STORE",
+          "Reachable from active roots",
+          "CHUNK POOL",
+          `${eligMiB.toFixed(1)} MiB eligible for gc`,
+        )}
+
+        ${rootRow(74, "loom-svg-rail-pin", "TIER 1 · PIN", "pin:llvm-19.1", pinDim)}
+        ${rootRow(146, "loom-svg-rail-accent", "TIER 2 · LOCKFILE", "main/loom.lock", mainDim)}
+        ${rootRow(218, "loom-svg-rail-accent", "TIER 2 · LOCKFILE", "fix-codegen/loom.lock", fixDim)}
+        ${rootRow(290, "loom-svg-rail-cache", "TIER 3 · CACHE", "old-download", cacheDim)}
+
+        <!-- Roots -> Trees -->
+        ${arrow(212, 98, 326, 126, pinDim ? "loom-svg-edge-dim" : "loom-svg-edge-pin")}
+        ${arrow(212, 170, 326, 140, mainDim ? "loom-svg-edge-dim" : "loom-svg-edge-accent")}
+        ${arrow(248, 242, 326, 242, fixDim ? "loom-svg-edge-dim" : "loom-svg-edge-accent")}
+        ${arrow(200, 314, 326, 320, cacheDim ? "loom-svg-edge-dim" : "loom-svg-edge-cache")}
+
+        <!-- Col 2: Trees -->
+        <g opacity="${t191Alive ? "1" : "0.4"}">
+          <text x="332" y="128" class="loom-svg-node-title">Tree a9f1…</text>
+          <text x="332" y="148" class="loom-svg-muted">llvm-19.1 (48.0 MiB)</text>
+        </g>
+        <g opacity="${t192Alive ? "1" : "0.4"}">
+          <text x="332" y="236" class="loom-svg-node-title">Tree c4d8…</text>
+          <text x="332" y="256" class="loom-svg-muted">llvm-19.2 (48.0 MiB)</text>
+        </g>
+        <g opacity="${cacheDim ? "0.4" : "1"}">
+          <text x="332" y="318" class="loom-svg-node-title">snap_01M…D</text>
+          <text x="332" y="338" class="loom-svg-muted">unreferenced cache</text>
+        </g>
+
+        <!-- Trees -> Chunk buckets -->
+        ${arrow(490, 126, 642, 108, t191Alive ? "loom-svg-edge-accent" : "loom-svg-edge-dim")}
+        ${arrow(490, 140, 642, 182, t191Alive ? "loom-svg-edge-accent" : "loom-svg-edge-dim")}
+        ${arrow(490, 232, 642, 122, t192Alive ? "loom-svg-edge-accent" : "loom-svg-edge-dim")}
+        ${arrow(490, 248, 642, 256, t192Alive ? "loom-svg-edge-accent" : "loom-svg-edge-dim")}
+        ${arrow(490, 326, 642, 330, !cacheDim ? "loom-svg-edge-cache" : "loom-svg-edge-dim")}
+
+        ${bucketSvg}
+      `;
+
+      stageEl.innerHTML = svg;
+
+      if (dropped.size === 0) {
+        takeawayEl.innerHTML =
+          "Every chunk is reachable from at least one root. Check <code>main/loom.lock</code>, then check <code>pin:llvm-19.1</code> too, to see why removing one root rarely deletes shared chunks.";
+      } else if (eligMiB === 0) {
+        takeawayEl.innerHTML =
+          "<strong>0.0 MiB eligible:</strong> dropping <code>main/loom.lock</code> alone removes nothing because <code>pin:llvm-19.1</code> and <code>fix-codegen/loom.lock</code> still reference all of those chunks.";
+      } else {
+        takeawayEl.innerHTML =
+          `<strong>${eligMiB.toFixed(1)} MiB eligible for <code>loom gc</code>.</strong> Any chunk still reachable from a remaining pin or live <code>loom.lock</code> stays protected.`;
+      }
+
+      controlsEl.querySelectorAll("[data-drop]").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          if (cb.checked) dropped.add(cb.dataset.drop);
+          else dropped.delete(cb.dataset.drop);
+          render();
+        });
+      });
+    }
+
+    function render() {
+      root.querySelectorAll("[data-step]").forEach((btn) => {
+        btn.setAttribute("aria-selected", String(Number(btn.dataset.step) === step));
+      });
+      prevBtn.disabled = step === 1;
+      nextBtn.disabled = step === 4;
+
+      if (step === 1) renderStep1();
+      else if (step === 2) renderStep2();
+      else if (step === 3) renderStep3();
+      else renderStep4();
+    }
+
+    root.querySelectorAll("[data-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        step = Number(btn.dataset.step);
+        render();
+      });
+    });
+    prevBtn.addEventListener("click", () => {
+      if (step > 1) {
+        step -= 1;
+        render();
+      }
+    });
+    nextBtn.addEventListener("click", () => {
+      if (step < 4) {
+        step += 1;
+        render();
+      }
+    });
+
+    render();
+  })();
+</script>
