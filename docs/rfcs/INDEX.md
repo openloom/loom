@@ -4,9 +4,9 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 0 | 4 | 0 | 0 | 0 |
+| 0 | 0 | 0 | 4 | 0 | 0 |
 
-## Accepted (Stage 2)
+## Available (Stage 3)
 
 - [0001: Canonical Wire Format and Per-Directory Merkle Identity](0001-wire-format-and-merkle-identity.md)
 - [0002: Local Chunk Store, Catalog, and Safe Materialization](0002-local-store-and-materialization.md)

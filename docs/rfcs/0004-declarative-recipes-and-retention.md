@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 axioms:
   - ax:logical-identity-over-physical-layout
   - ax:independence-over-aliasing

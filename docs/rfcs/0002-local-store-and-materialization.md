@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 axioms:
   - ax:independence-over-aliasing
   - ax:explicit-durability-boundaries
