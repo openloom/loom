@@ -1568,6 +1568,11 @@ fn sync_tree_recursive(dir: &Path) -> io::Result<()> {
         if meta.file_type().is_dir() {
             sync_tree_recursive(&path)?;
         } else if meta.file_type().is_file() {
+            // On Windows, `FlushFileBuffers` (`File::sync_all`) requires `GENERIC_WRITE`
+            // and returns `ERROR_ACCESS_DENIED` (os error 5) on read-only handles.
+            #[cfg(windows)]
+            let f = fs::OpenOptions::new().write(true).open(&path)?;
+            #[cfg(not(windows))]
             let f = open_file_no_follow(&path)?;
             sync_file_regular(&f)?;
         }
