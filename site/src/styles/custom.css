@@ -1,0 +1,324 @@
+/* Typographic, restraint-first styling for Loom docs and interactive studies.
+   Hierarchy comes from typography, spacing, alignment, and hairline rules —
+   never nested card boxes or badge soup. */
+
+:root {
+  /* Starlight already flips --sl-color-white (primary ink) and --sl-color-black
+     (page background) between dark and light themes. */
+  --loom-ink: var(--sl-color-white);
+  --loom-muted: var(--sl-color-gray-2);
+  --loom-hairline: var(--sl-color-gray-5);
+  --loom-surface: color-mix(in srgb, var(--sl-color-gray-6) 55%, transparent);
+  --loom-seg-project: #3b82f6;
+  --loom-seg-pin: #8b5cf6;
+  --loom-seg-cache: #64748b;
+  --loom-seg-eligible: #f59e0b;
+  --loom-seg-kept: #10b981;
+}
+
+:root[data-theme="light"] {
+  --loom-muted: var(--sl-color-gray-3);
+  --loom-surface: color-mix(in srgb, var(--sl-color-gray-6) 65%, transparent);
+  --loom-seg-project: #2563eb;
+  --loom-seg-pin: #7c3aed;
+  --loom-seg-cache: #64748b;
+  --loom-seg-eligible: #d97706;
+  --loom-seg-kept: #059669;
+}
+
+.loom-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.loom-study {
+  margin: 2rem 0;
+  padding: 1.5rem 0;
+  border-top: 1px solid var(--loom-hairline);
+  border-bottom: 1px solid var(--loom-hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.loom-study-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  margin-bottom: 1rem;
+}
+
+.loom-study-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.loom-study-tabs {
+  display: inline-flex;
+  gap: 1rem;
+  border-bottom: 1px solid var(--loom-hairline);
+}
+
+.loom-study-tab {
+  appearance: none;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 0.25rem 0;
+  margin-bottom: -1px;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--loom-muted);
+  cursor: pointer;
+}
+
+.loom-study-tab[aria-selected="true"] {
+  color: var(--loom-ink);
+  border-bottom-color: var(--loom-seg-project);
+  font-weight: 600;
+}
+
+.loom-measure-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.82rem;
+  color: var(--loom-muted);
+  margin-bottom: 0.4rem;
+}
+
+.loom-measure-bar {
+  display: flex;
+  height: 28px;
+  width: 100%;
+  gap: 2px;
+  margin-bottom: 0.5rem;
+}
+
+.loom-seg {
+  position: relative;
+  height: 100%;
+  border-radius: 2px;
+  transition: opacity 140ms ease, filter 140ms ease, background 140ms ease;
+  cursor: pointer;
+}
+
+.loom-seg[data-tier="project"] {
+  background: var(--loom-seg-project);
+}
+
+.loom-seg[data-tier="pin"] {
+  background: var(--loom-seg-pin);
+}
+
+.loom-seg[data-tier="cache"] {
+  background: var(--loom-seg-cache);
+}
+
+.loom-seg[data-state="dim"] {
+  opacity: 0.28;
+}
+
+.loom-seg[data-state="referenced"] {
+  opacity: 0.92;
+  outline: 2px solid var(--loom-ink);
+  outline-offset: -2px;
+}
+
+.loom-seg[data-state="eligible"] {
+  opacity: 1;
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--loom-seg-eligible),
+    var(--loom-seg-eligible) 6px,
+    color-mix(in srgb, var(--loom-seg-eligible) 65%, transparent) 6px,
+    color-mix(in srgb, var(--loom-seg-eligible) 65%, transparent) 12px
+  );
+}
+
+.loom-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  font-size: 0.78rem;
+  color: var(--loom-muted);
+  margin-bottom: 1.25rem;
+}
+
+.loom-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 0.35rem;
+  vertical-align: -1px;
+}
+
+.loom-roots-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  margin: 0 0 1rem 0;
+}
+
+.loom-roots-table th {
+  text-align: left;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--loom-muted);
+  padding: 0.4rem 0.5rem;
+  border-bottom: 1px solid var(--loom-hairline);
+}
+
+.loom-roots-table th.num,
+.loom-roots-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.loom-roots-table tbody tr {
+  border-bottom: 1px solid color-mix(in srgb, var(--loom-hairline) 55%, transparent);
+  cursor: pointer;
+}
+
+.loom-roots-table tbody tr:hover {
+  background: var(--loom-surface);
+}
+
+.loom-roots-table tbody tr[data-selected="true"] {
+  background: color-mix(in srgb, var(--loom-seg-eligible) 10%, transparent);
+}
+
+.loom-roots-table td {
+  padding: 0.5rem;
+  vertical-align: middle;
+}
+
+.loom-root-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 500;
+}
+
+.loom-root-kind {
+  font-size: 0.75rem;
+  color: var(--loom-muted);
+  margin-left: 0.35rem;
+  font-weight: 400;
+}
+
+.loom-summary-prose {
+  padding: 0.85rem 0 0.25rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.loom-summary-prose strong {
+  font-weight: 600;
+}
+
+.loom-summary-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.75rem 1.5rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 60%, transparent);
+}
+
+.loom-metric-label {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--loom-muted);
+}
+
+.loom-metric-value {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.loom-metric-value.is-eligible {
+  color: var(--loom-seg-eligible);
+}
+
+.loom-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+  margin-bottom: 0.75rem;
+}
+
+.loom-matrix-table th,
+.loom-matrix-table td {
+  padding: 0.42rem 0.5rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--loom-hairline) 50%, transparent);
+}
+
+.loom-matrix-table th.dot-col,
+.loom-matrix-table td.dot-col {
+  text-align: center;
+  width: 4.5rem;
+}
+
+.loom-matrix-table td.dot-col {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.loom-matrix-table tr[data-eligible="true"] {
+  background: color-mix(in srgb, var(--loom-seg-eligible) 12%, transparent);
+}
+
+.loom-matrix-table tfoot td {
+  border-top: 1px solid var(--loom-hairline);
+  border-bottom: 0;
+  font-weight: 600;
+}
+
+.loom-terminal-pre {
+  margin: 0;
+  padding: 1rem 1.15rem;
+  background: var(--sl-color-bg-nav);
+  border-left: 2px solid var(--loom-hairline);
+  font-family: var(--sl-font-mono);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.loom-caveat {
+  margin-top: 0.85rem;
+  font-size: 0.8rem;
+  color: var(--loom-muted);
+}
+
+.loom-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.85rem;
+  font-size: 0.8rem;
+  color: var(--loom-muted);
+}
+
+.loom-preset-btn {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--sl-color-text-accent);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.loom-hidden {
+  display: none !important;
+}

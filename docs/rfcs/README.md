@@ -37,18 +37,17 @@ with early public-facing grounding and our highest-leverage UX foundation:
      small dogfooding tools that improve daily work and demonstrate Loom's
      value.
 
-## Next Epic: Read-Only Inspection & Workspace Disk Accounting (`0 -> 1 -> 2`)
+## Next Epic: Read-Only Inspection & Workspace Disk Accounting (`1 -> 2 -> 3`)
 
-Promote and implement the two foundational interface RFCs once the public
-guides and Study 1 prototypes sharpen their contracts:
+Design, accept, and implement the two promoted Stage 1 interface RFCs as the
+public guides and Study 1 prototypes sharpen their contracts:
 
-- [Read-Only Artifact and Store Inspection](ideas/read-only-inspection-and-reports.md)
-  (`idea -> proposal -> accepted`) — non-creating inspection API, versioned
-  `--json`, typed uncertainty, and exit codes.
-- [Workspace Disk Accounting and Interactive Cleanup Previews](ideas/workspace-disk-accounting-and-cleanup-previews.md)
-  (`idea -> proposal -> accepted`) — workspace-first `loom status`, disjoint
-  chunk-overlap visualization, drift reporting, and union-based cleanup
-  previews.
+- **[RFC 0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)**
+  (`stage: proposal`) — non-creating inspection API, versioned `--json`, typed
+  uncertainty, and exit codes.
+- **[RFC 0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)**
+  (`stage: proposal`) — workspace-first `loom status`, disjoint chunk-overlap
+  visualization, drift reporting, and union-based cleanup previews.
 
 ## Architecture Map
 
@@ -73,12 +72,12 @@ guides and Study 1 prototypes sharpen their contracts:
   adapters, and three-tier durability / cost-aware auto-collection GC.
 
 ### Interfaces, Inspection, & Workflows
-- **[Idea: Read-Only Artifact and Store Inspection](ideas/read-only-inspection-and-reports.md)**
-  (`stage: idea`) — Non-creating Rust inspection API, structured uncertainty,
-  and versioned `--json` across read commands.
-- **[Idea: Workspace Disk Accounting and Interactive Cleanup Previews](ideas/workspace-disk-accounting-and-cleanup-previews.md)**
-  (`stage: idea`) — Workspace-first `loom status`, shared-chunk overlap matrix,
-  drift lines, and multi-root "what-if" cleanup previews.
+- **[RFC 0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)**
+  (`stage: proposal`) — Non-creating Rust inspection API, structured
+  uncertainty, and versioned `--json` across read commands.
+- **[RFC 0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)**
+  (`stage: proposal`) — Workspace-first `loom status`, shared-chunk overlap
+  matrix, drift lines, and multi-root "what-if" cleanup previews.
 - **[Idea: Public Guides and Executable Specimens](ideas/public-guides-and-executable-specimens.md)**
   (`stage: idea`) — Hosted + offline `loom docs` guides, honest positioning,
   and runnable/interactive specimens.

@@ -1,0 +1,390 @@
+---
+interface Props {
+  compact?: boolean;
+}
+const { compact = false } = Astro.props;
+const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<section class="loom-study not-content" id={studyId} aria-label="Interactive shared-storage study">
+  <div class="loom-study-head">
+    <h3 class="loom-study-title">Study 1: Where did my disk space go?</h3>
+    <div class="loom-study-tabs" role="tablist" aria-label="View mode">
+      <button type="button" class="loom-study-tab" role="tab" data-view="whatif" aria-selected="true">
+        What-if cleanup
+      </button>
+      <button type="button" class="loom-study-tab" role="tab" data-view="matrix" aria-selected="false">
+        Overlap matrix
+      </button>
+      <button type="button" class="loom-study-tab" role="tab" data-view="terminal" aria-selected="false">
+        Terminal view
+      </button>
+    </div>
+  </div>
+
+  <div class="loom-presets">
+    <span>Try:</span>
+    <button type="button" class="loom-preset-btn" data-preset="main">Drop compiler-main only</button>
+    <button type="button" class="loom-preset-btn" data-preset="both-compilers">Drop compiler-main + compiler-next</button>
+    <button type="button" class="loom-preset-btn" data-preset="cache-only">Prune cache only</button>
+    <button type="button" class="loom-preset-btn" data-preset="clear">Reset</button>
+  </div>
+
+  <div class="loom-measure-label-row">
+    <span>Distinct stored chunks — <strong>6.8 GiB</strong> total (5.8 GiB protected · 1.0 GiB cache)</span>
+    <span data-bar-hint>Select roots below to see what becomes eligible</span>
+  </div>
+
+  <div class="loom-measure-bar" data-bar role="img" aria-label="Partitioned store chunk measure"></div>
+
+  <div class="loom-legend">
+    <span><i class="loom-swatch" style="background: var(--loom-seg-project)"></i>Protected by projects (5.0 GiB)</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-pin)"></i>Pinned only (0.8 GiB)</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-cache)"></i>Cache only (1.0 GiB)</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-eligible)"></i>Newly eligible for cleanup</span>
+  </div>
+
+  <div data-panel="whatif">
+    <div class="loom-table-wrap">
+      <table class="loom-roots-table">
+        <thead>
+          <tr>
+            <th>Root</th>
+            <th class="num">Files</th>
+            <th class="num">Chunks</th>
+            <th class="num">Only here</th>
+          </tr>
+        </thead>
+        <tbody data-roots-body></tbody>
+      </table>
+    </div>
+
+    <div class="loom-summary-prose" data-prose aria-live="polite"></div>
+
+    <div class="loom-summary-metrics">
+      <div>
+        <span class="loom-metric-label">Newly eligible for cleanup</span>
+        <span class="loom-metric-value is-eligible" data-metric-eligible>0 B</span>
+      </div>
+      <div>
+        <span class="loom-metric-label">Still protected by remaining roots</span>
+        <span class="loom-metric-value" data-metric-protected>5.8 GiB</span>
+      </div>
+      <div>
+        <span class="loom-metric-label">Removed by this preview</span>
+        <span class="loom-metric-value">0 B</span>
+      </div>
+    </div>
+  </div>
+
+  <div data-panel="matrix" class="loom-hidden">
+    <div class="loom-table-wrap">
+      <table class="loom-matrix-table">
+        <thead>
+          <tr>
+            <th>Disjoint chunk group</th>
+            <th class="dot-col">main</th>
+            <th class="dot-col">next</th>
+            <th class="dot-col">tests</th>
+            <th class="dot-col">pin</th>
+            <th class="dot-col">cache</th>
+            <th class="num">Chunks</th>
+          </tr>
+        </thead>
+        <tbody data-matrix-body></tbody>
+        <tfoot>
+          <tr>
+            <td colspan="6">Total distinct chunk data (counted once)</td>
+            <td class="num">6.8 GiB</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <div class="loom-summary-prose" data-matrix-note>
+      Every row is a disjoint set of stored chunks, so the right column adds up cleanly.
+      Toggle roots in <strong>What-if cleanup</strong> to watch rows turn eligible only when every dot in that row is selected.
+    </div>
+  </div>
+
+  <div data-panel="terminal" class="loom-hidden">
+    <pre class="loom-terminal-pre" data-terminal-out></pre>
+  </div>
+
+  {!compact && (
+    <p class="loom-caveat">
+      Illustrative fixture modeled on Loom's exact chunk-set math. Removing a chunk blob from the store
+      does not immediately free filesystem blocks if an independent checkout still shares those extents
+      through copy-on-write cloning.
+    </p>
+  )}
+</section>
+
+<script define:vars={{ studyId }}>
+  (() => {
+    const rootEl = document.getElementById(studyId);
+    if (!rootEl) return;
+
+    const ROOTS = [
+      { id: "main", label: "compiler-main", kind: "loom.lock", filesMiB: 5000 },
+      { id: "next", label: "compiler-next", kind: "loom.lock", filesMiB: 4800 },
+      { id: "tests", label: "editor-tests", kind: "loom.lock", filesMiB: 1800 },
+      { id: "pin", label: "pin:release-2026", kind: "Tier 1 pin", filesMiB: 2200 },
+      { id: "cache", label: "Tier 3 cache", kind: "evictable", filesMiB: 1300 },
+    ];
+
+    // Disjoint chunk sets. Every chunk in the store lives in exactly one group,
+    // ordered by strongest retention precedence (project -> pin -> cache).
+    const GROUPS = [
+      {
+        id: "shared-all-3",
+        desc: "Shared LLVM/runtime base",
+        tier: "project",
+        holders: ["main", "next", "tests", "pin"],
+        mib: 1400,
+      },
+      {
+        id: "shared-compilers",
+        desc: "SDK 3.2 toolchain binaries",
+        tier: "project",
+        holders: ["main", "next"],
+        mib: 2400,
+      },
+      {
+        id: "only-main",
+        desc: "compiler-main fixtures",
+        tier: "project",
+        holders: ["main"],
+        mib: 300,
+      },
+      {
+        id: "only-next",
+        desc: "compiler-next fixtures",
+        tier: "project",
+        holders: ["next"],
+        mib: 700,
+      },
+      {
+        id: "only-tests",
+        desc: "editor-tests corpus",
+        tier: "project",
+        holders: ["tests"],
+        mib: 200,
+      },
+      {
+        id: "only-pin",
+        desc: "release-2026 archive delta",
+        tier: "pin",
+        holders: ["pin"],
+        mib: 800,
+      },
+      {
+        id: "only-cache",
+        desc: "Unreferenced downloads & unnamed syncs",
+        tier: "cache",
+        holders: ["cache"],
+        mib: 1000,
+      },
+    ];
+
+    const TOTAL_MIB = GROUPS.reduce((s, g) => s + g.mib, 0);
+    const selected = new Set(["main"]);
+    let activeView = "whatif";
+
+    function fmtMiB(mib) {
+      if (mib === 0) return "0 B";
+      if (mib >= 1000) return `${(mib / 1000).toFixed(1)} GiB`;
+      return `${mib} MiB`;
+    }
+
+    function rootReferencedMiB(id) {
+      return GROUPS.filter((g) => g.holders.includes(id)).reduce((s, g) => s + g.mib, 0);
+    }
+
+    function rootExclusiveMiB(id) {
+      return GROUPS.filter((g) => g.holders.length === 1 && g.holders[0] === id).reduce(
+        (s, g) => s + g.mib,
+        0,
+      );
+    }
+
+    function isGroupEligible(g) {
+      if (selected.size === 0) return false;
+      return g.holders.every((h) => selected.has(h));
+    }
+
+    function isGroupReferencedBySelected(g) {
+      return g.holders.some((h) => selected.has(h));
+    }
+
+    const barEl = rootEl.querySelector("[data-bar]");
+    const barHintEl = rootEl.querySelector("[data-bar-hint]");
+    const rootsBody = rootEl.querySelector("[data-roots-body]");
+    const matrixBody = rootEl.querySelector("[data-matrix-body]");
+    const proseEl = rootEl.querySelector("[data-prose]");
+    const metricElig = rootEl.querySelector("[data-metric-eligible]");
+    const metricProt = rootEl.querySelector("[data-metric-protected]");
+    const termOut = rootEl.querySelector("[data-terminal-out]");
+
+    function render() {
+      // 1. Persistent horizontal measure
+      barEl.innerHTML = "";
+      for (const g of GROUPS) {
+        const seg = document.createElement("div");
+        seg.className = "loom-seg";
+        seg.dataset.tier = g.tier;
+        seg.style.flex = `${g.mib} 0 0%`;
+        const eligible = isGroupEligible(g);
+        const touched = isGroupReferencedBySelected(g);
+        if (eligible) {
+          seg.dataset.state = "eligible";
+        } else if (selected.size > 0 && touched) {
+          seg.dataset.state = "referenced";
+        } else if (selected.size > 0) {
+          seg.dataset.state = "dim";
+        } else {
+          seg.dataset.state = "normal";
+        }
+        seg.title = `${g.desc}: ${fmtMiB(g.mib)} (held by ${g.holders.join(", ")})`;
+        barEl.appendChild(seg);
+      }
+
+      // 2. Roots table
+      rootsBody.innerHTML = "";
+      for (const r of ROOTS) {
+        const tr = document.createElement("tr");
+        const isSel = selected.has(r.id);
+        tr.dataset.selected = String(isSel);
+        tr.innerHTML = `
+          <td>
+            <label class="loom-root-check">
+              <input type="checkbox" ${isSel ? "checked" : ""} data-root-id="${r.id}" />
+              <span>${r.label} <span class="loom-root-kind">${r.kind}</span></span>
+            </label>
+          </td>
+          <td class="num">${fmtMiB(r.filesMiB)}</td>
+          <td class="num">${fmtMiB(rootReferencedMiB(r.id))}</td>
+          <td class="num">${fmtMiB(rootExclusiveMiB(r.id))}</td>
+        `;
+        tr.addEventListener("click", (ev) => {
+          if (ev.target && ev.target.tagName === "INPUT") return;
+          toggleRoot(r.id);
+        });
+        tr.querySelector("input").addEventListener("change", () => toggleRoot(r.id));
+        rootsBody.appendChild(tr);
+      }
+
+      // 3. Summary metrics & plain-English explanation
+      const eligibleGroups = GROUPS.filter(isGroupEligible);
+      const eligibleMiB = eligibleGroups.reduce((s, g) => s + g.mib, 0);
+      const remainingProtectedMiB = GROUPS.filter(
+        (g) => !isGroupEligible(g) && g.holders.some((h) => h !== "cache" && !selected.has(h)),
+      ).reduce((s, g) => s + g.mib, 0);
+
+      metricElig.textContent = fmtMiB(eligibleMiB);
+      metricProt.textContent = fmtMiB(remainingProtectedMiB);
+
+      if (selected.size === 0) {
+        barHintEl.textContent = "No roots selected — showing full store partition";
+        proseEl.innerHTML =
+          "Select one or more projects or pins above to preview what happens if they stop protecting their artifacts. Notice how <strong>compiler-main</strong> alone only frees <strong>300 MiB</strong>, while selecting <strong>compiler-main + compiler-next</strong> together unlocks their shared <strong>2.4 GiB</strong> SDK.";
+      } else {
+        const names = ROOTS.filter((r) => selected.has(r.id)).map((r) => `<strong>${r.label}</strong>`);
+        const heldBack = GROUPS.filter((g) => isGroupReferencedBySelected(g) && !isGroupEligible(g));
+        const heldBackMiB = heldBack.reduce((s, g) => s + g.mib, 0);
+        const otherHolders = Array.from(
+          new Set(
+            heldBack.flatMap((g) => g.holders.filter((h) => !selected.has(h))),
+          ),
+        ).map((id) => ROOTS.find((r) => r.id === id)?.label || id);
+
+        barHintEl.textContent = `${fmtMiB(eligibleMiB)} newly eligible across ${selected.size} selected root(s)`;
+
+        if (heldBackMiB > 0) {
+          proseEl.innerHTML =
+            `Dropping protection on ${names.join(" + ")} makes <strong>${fmtMiB(eligibleMiB)}</strong> newly eligible for cleanup. ` +
+            `Another <strong>${fmtMiB(heldBackMiB)}</strong> referenced by this selection stays protected because ${otherHolders.join(", ")} still depend on those chunks.`;
+        } else {
+          proseEl.innerHTML =
+            `Dropping protection on ${names.join(" + ")} makes all <strong>${fmtMiB(eligibleMiB)}</strong> of their referenced chunks newly eligible for cleanup (no other roots depend on them).`;
+        }
+      }
+
+      // 4. Disjoint overlap matrix
+      matrixBody.innerHTML = "";
+      for (const g of GROUPS) {
+        const tr = document.createElement("tr");
+        tr.dataset.eligible = String(isGroupEligible(g));
+        const dots = ["main", "next", "tests", "pin", "cache"]
+          .map((id) => `<td class="dot-col">${g.holders.includes(id) ? "●" : ""}</td>`)
+          .join("");
+        tr.innerHTML = `
+          <td>${g.desc}</td>
+          ${dots}
+          <td class="num">${fmtMiB(g.mib)}</td>
+        `;
+        matrixBody.appendChild(tr);
+      }
+
+      // 5. Plain-text terminal parity view
+      const lines = [
+        "$ loom status --all",
+        "",
+        "                         main   next   tests   pin   cache     Chunks",
+      ];
+      for (const g of GROUPS) {
+        const cols = ["main", "next", "tests", "pin", "cache"]
+          .map((id) => (g.holders.includes(id) ? "●" : " ").padStart(3).padEnd(7))
+          .join("");
+        const mark = isGroupEligible(g) ? "  ← eligible" : "";
+        const label = g.desc.slice(0, 23).padEnd(23);
+        lines.push(`  ${label} ${cols} ${fmtMiB(g.mib).padStart(7)}${mark}`);
+      }
+      lines.push("  ──────────────────────────────────────────────────────────────────────");
+      lines.push(`  Distinct chunk data (counted once)                          ${fmtMiB(TOTAL_MIB).padStart(7)}`);
+      lines.push("");
+      if (selected.size > 0) {
+        const selList = ROOTS.filter((r) => selected.has(r.id)).map((r) => r.label).join(" + ");
+        lines.push(`What-if preview (${selList}):`);
+        lines.push(`  Newly eligible for cleanup    ${fmtMiB(eligibleMiB)}`);
+        lines.push(`  Still protected               ${fmtMiB(remainingProtectedMiB)}`);
+        lines.push("  Removed by this preview       0 B");
+      }
+      termOut.textContent = lines.join("\n");
+    }
+
+    function toggleRoot(id) {
+      if (selected.has(id)) selected.delete(id);
+      else selected.add(id);
+      render();
+    }
+
+    rootEl.querySelectorAll("[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeView = btn.dataset.view;
+        rootEl.querySelectorAll("[data-view]").forEach((b) => {
+          b.setAttribute("aria-selected", String(b.dataset.view === activeView));
+        });
+        rootEl.querySelectorAll("[data-panel]").forEach((p) => {
+          p.classList.toggle("loom-hidden", p.dataset.panel !== activeView);
+        });
+      });
+    });
+
+    rootEl.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selected.clear();
+        const preset = btn.dataset.preset;
+        if (preset === "main") selected.add("main");
+        else if (preset === "both-compilers") {
+          selected.add("main");
+          selected.add("next");
+        } else if (preset === "cache-only") {
+          selected.add("cache");
+        }
+        render();
+      });
+    });
+
+    render();
+  })();
+</script>

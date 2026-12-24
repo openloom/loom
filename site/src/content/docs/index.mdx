@@ -1,0 +1,59 @@
+---
+title: Give each worktree its own copy of a large SDK
+description: Ordinary independent file trees backed by a daemonless, content-addressed local store.
+---
+
+import SharedStorageStudy from '../../components/SharedStorageStudy.astro';
+
+Your compiler, editor, and tests can modify checked-out files in one worktree
+without affecting another worktree or corrupting the store. Loom stores
+repeated content once in a local directory, uses filesystem cloning where the
+volume supports it, and requires no background daemon, account, or FUSE mount.
+
+- **What does someone need besides your Git checkout?** Declare a compiler
+  toolchain, test corpus, or archive in `loom.toml`, pin its contents in
+  `loom.lock`, and materialize independent working copies offline.
+- **Real files everywhere:** Every checkout is an ordinary directory tree —
+  never hardlinked aliases and never a virtual filesystem. Delete a checkout
+  with `rm -rf` and nothing in Loom breaks.
+- **Three clear retention rules:** Explicit pins stay until you unpin them;
+  active `loom.lock` workspaces stay while their lockfile references them;
+  only unreferenced downloads and unnamed snapshots expire under a cache budget.
+
+```sh
+loom lock
+loom fetch --frozen
+loom checkout --offline --frozen lock:sdk ../feature-fix/.tools/sdk
+```
+
+[Start the first five minutes →](/getting-started/) · [When to use something else →](/compare/)
+
+---
+
+## Try the storage model right here
+
+Shared content-addressed storage breaks naive "size per project" reporting.
+Toggle one project below — then toggle a second project sharing the same SDK —
+to see why removing one project barely moves the needle while removing both
+unlocks the shared `2.4 GiB` toolchain.
+
+<SharedStorageStudy />
+
+---
+
+## Read the four hard questions first
+
+If you are deciding whether Loom fits your workflow, start with the operational
+questions that usually break storage tools in week two:
+
+1. [Two Worktrees, One SDK](/guides/two-worktrees-one-sdk/) — how independent
+   checkouts behave when you edit files in one worktree while running tests in
+   another.
+2. [Where Did My Disk Space Go?](/guides/where-did-my-disk-space-go/) — how to
+   tell checked-out size, shared chunks, and actually reclaimable space apart.
+3. [Should I Sync My Build Directory?](/guides/sync-build-directory/) — what
+   `loom sync` changes about timestamps, permissions, hardlinks, and host
+   metadata.
+4. [Upgrades and Store Compatibility](/guides/store-upgrades/) — what happens
+   when a store format outpaces your binary, and what `loom catalog rebuild`
+   does and does not restore.

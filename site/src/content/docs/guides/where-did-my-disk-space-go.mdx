@@ -1,0 +1,53 @@
+---
+title: Where Did My Disk Space Go?
+description: Understand checked-out file size, distinct stored chunks, shared overlap across projects, and what cleanup actually removes.
+---
+
+import SharedStorageStudy from '../../../components/SharedStorageStudy.astro';
+
+When you return to a machine after a month and see a 20 GiB Loom store, four
+different questions are easy to mix together:
+
+1. **Files if checked out** — how many bytes a project's files add up to when
+   materialized (counting duplicate files across versions).
+2. **Distinct chunks in the store** — how many unique chunk bytes are actually
+   stored for that project in `~/.loom/store/v1/chunks/`.
+3. **Only here** — chunks referenced by *only* this project or pin, and by
+   nothing else.
+4. **Newly eligible for cleanup** — chunks that become unreferenced when you
+   drop a *set* of roots together.
+
+Removing one project that shares a `2.4 GiB` SDK with a sibling branch frees
+only its exclusive fixtures. Removing **both** projects unlocks the `2.4 GiB`
+SDK.
+
+<SharedStorageStudy compact />
+
+## How Loom decides what to keep
+
+Loom uses three explicit retention tiers (configured in `~/.loom/config.toml`,
+default cache budget `20 GiB`):
+
+| Tier | What lives here | Automatically evicted? |
+| --- | --- | --- |
+| **Tier 1 — Explicit pins** | `loom pin`, `loom ingest --name`, `loom sync --name`, and active sync recovery journals | **Never.** Stays until you run `loom unpin`. |
+| **Tier 2 — Live project workspaces** | Snapshots referenced by a `loom.lock` file on disk | **Never while referenced.** If a `loom.lock` is unreadable (for example on a disconnected external drive), Loom keeps its artifacts safely and marks the workspace `[unreadable]` in `loom status`. |
+| **Tier 3 — Budget-evictable cache** | Unreferenced recipe downloads (Band A) and unnamed local snapshots (Band B) | **Yes.** Band A (re-downloadable recipes) evicts strictly before Band B (local snapshots) using cost- and frequency-aware scoring. |
+
+## Preview before deleting anything
+
+```sh
+# Inspect pins, workspaces (including any unreadable lockfiles), and cache
+loom status
+
+# Preview what garbage collection would remove without touching disk
+loom gc --dry-run
+
+# Reclaim all Tier 3 cache while keeping every Tier 1 pin and live Tier 2 lockfile
+loom gc --prune-cache
+```
+
+**One honest filesystem caveat:** deleting a chunk file from `~/.loom/store`
+reduces Loom's stored chunk total immediately, but on APFS, XFS, or ReFS the OS
+only reclaims the underlying disk blocks once no independent copy-on-write
+checkout still references those extents.

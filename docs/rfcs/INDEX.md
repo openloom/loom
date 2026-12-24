@@ -4,7 +4,12 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7 | 0 | 0 | 4 | 0 | 0 |
+| 5 | 2 | 0 | 4 | 0 | 0 |
+
+## Proposals (Stage 1)
+
+- [0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)
+- [0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)
 
 ## Available (Stage 3)
 
@@ -20,5 +25,3 @@
 - [Interactive Local Store Explorer](ideas/interactive-local-store-explorer.md)
 - [Preparing Independent Project Workspaces](ideas/preparing-independent-project-workspaces.md)
 - [Public Guides and Executable Specimens](ideas/public-guides-and-executable-specimens.md)
-- [Read-Only Artifact and Store Inspection](ideas/read-only-inspection-and-reports.md)
-- [Workspace Disk Accounting and Interactive Cleanup Previews](ideas/workspace-disk-accounting-and-cleanup-previews.md)
