@@ -505,17 +505,48 @@ fn e5_empty_db_catalog_rebuild_preserves_multi_pin_and_state4_reserved_tag() {
     assert!(cat.get_active_pin_by_name("pin-b").unwrap().is_some());
     assert!(cat.get_active_pin_by_name("pin-a").unwrap().is_none(), "unpinned tag must not resurrect");
     assert!(cat.pin_name_is_taken("s4-tag").unwrap(), "State 4 reserved pin must survive DB wipe");
-    // Verify `chunk_map_index` was rebuilt!
+    // Verify `chunk_map_index` AND full Dir/File/Symlink `tree_edges` were rebuilt!
     let cmi_count: i64 = cat
         .conn()
         .query_row("SELECT COUNT(*) FROM chunk_map_index", [], |r| r.get(0))
         .unwrap();
     assert!(cmi_count > 0);
+    let te_dirs: i64 = cat
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 1 AND child_digest IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let te_files: i64 = cat
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 2 AND child_digest IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(te_dirs >= 2);
+    assert!(te_files >= 4);
+    #[cfg(unix)]
+    {
+        let te_symlinks: i64 = cat
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 3 AND child_digest IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(te_symlinks >= 1);
+    }
     drop(cat);
 
-    // Dismiss State 4 journal so normal checkout runs without State 4 blocking
+    // Dismiss State 4 journal so normal verify/checkout run without State 4 blocking
     let j = read_journal_file(&list_journal_files(&paths.journal_dir).unwrap()[0]).unwrap();
     ack_manual_recovery(&paths, &j.op_uuid).unwrap();
+    verify_store(&paths).unwrap();
 
     let restored = tmp.path().join("restored");
     checkout(&paths, "pin-b", &restored, CheckoutOptions::default()).unwrap();
@@ -557,6 +588,38 @@ fn e6_gc_preserves_pins_sweeps_chunk_map_index_and_reconciles_meta() {
     assert_eq!(dangling, 0);
     assert!(cat.get_snapshot(&dropped.snapshot_id).unwrap().is_none());
     assert!(cat.get_snapshot(&keep.snapshot_id).unwrap().is_some());
+    // Verify `tree_edges` retains Dir (1), File (2), and Symlink (3 with NULL child_digest)
+    // for the surviving pinned snapshot after GC.
+    let te_dirs: i64 = cat
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 1 AND child_digest IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let te_files: i64 = cat
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 2 AND child_digest IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(te_dirs >= 1);
+    assert!(te_files >= 3);
+    #[cfg(unix)]
+    {
+        let te_symlinks: i64 = cat
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM tree_edges WHERE child_kind = 3 AND child_digest IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(te_symlinks >= 1);
+    }
     drop(cat);
 
     verify_store(&paths).unwrap();
@@ -848,6 +911,28 @@ fn review_regressions_edge_cases_and_safety_guards() {
         .unwrap();
     }
 
-    // 9. Suppress unused warning on `ing`
+    // 9. Verify `tree_edges` indexes Dir (1), File (2), AND Symlink (3 with NULL child_digest)
+    //    per RFC 0002 §4!
+    {
+        let cat = Catalog::open_writable(&paths.catalog_path).unwrap();
+        let dirs: i64 = cat
+            .conn()
+            .query_row("SELECT COUNT(*) FROM tree_edges WHERE child_kind = 1 AND child_digest IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        let files: i64 = cat
+            .conn()
+            .query_row("SELECT COUNT(*) FROM tree_edges WHERE child_kind = 2 AND child_digest IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert!(dirs >= 2);
+        assert!(files >= 4);
+        #[cfg(unix)]
+        {
+            let symlinks: i64 = cat
+                .conn()
+                .query_row("SELECT COUNT(*) FROM tree_edges WHERE child_kind = 3 AND child_digest IS NULL", [], |r| r.get(0))
+                .unwrap();
+            assert!(symlinks >= 1);
+        }
+    }
     assert!(!ing.snapshot_id.as_str().is_empty());
 }

@@ -190,10 +190,13 @@ pub fn ingest_directory(
         pinned_at: now,
     });
 
-    // Strict write-order invariant (RFC 0002 §4): chunks -> .meta (for Tier 1 pins) -> SQLite last.
+    // Strict write-order invariant (RFC 0002 §4): chunks -> durability barrier (.meta or
+    // batch `F_FULLFSYNC` on `chunks_dir`) -> SQLite last.
     if let Some(ref p) = pin {
         let export = build_meta_from_built(&snap, &built, vec![p.clone()], 1);
         write_meta_atomic(&paths.tmp_dir, &paths.snapshots_dir, &export)?;
+    } else {
+        crate::fs_meta::sync_dir_barrier(&paths.chunks_dir)?;
     }
 
     cat.commit_snapshot(
@@ -1552,11 +1555,7 @@ pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
         match kind {
             KIND_TREE => {
                 let tree = Tree::decode(&bytes)?;
-                for entry in &tree.entries {
-                    if matches!(entry.kind, TreeEntryKind::Directory { .. }) {
-                        expected_tree_edges += 1;
-                    }
-                }
+                expected_tree_edges += tree.entries.len();
             }
             KIND_CHUNK_MAP => {
                 let map = ChunkMap::decode(&bytes)?;

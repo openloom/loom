@@ -13,6 +13,30 @@ pub const PROFILE1_AVG_SIZE: u32 = 512 * 1024;
 pub const PROFILE1_MAX_SIZE: u32 = 2048 * 1024;
 pub const PROFILE1_SEED: u64 = 0;
 
+/// Parameterized chunking profile (used by default `profile_id = 1` and Stage 2 Gate 1 benchmarks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkProfileParams {
+    FastCdcV2020 {
+        profile_id: u32,
+        min_size: u32,
+        avg_size: u32,
+        max_size: u32,
+        seed: u64,
+    },
+    /// Whole-file CAS control (no sub-file chunking; rejects files exceeding `u32::MAX`).
+    WholeFileControl { profile_id: u32 },
+}
+
+impl ChunkProfileParams {
+    pub const BASELINE: Self = Self::FastCdcV2020 {
+        profile_id: PROFILE_FASTCDC_V2020_BASELINE,
+        min_size: PROFILE1_MIN_SIZE,
+        avg_size: PROFILE1_AVG_SIZE,
+        max_size: PROFILE1_MAX_SIZE,
+        seed: PROFILE1_SEED,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct ChunkedFile {
     pub file_digest: FileDigest,
@@ -25,14 +49,21 @@ pub struct ChunkedFile {
     pub reused_chunks: u64,
 }
 
-/// Chunk and store a single file from a bounded streaming reader without `mmap`.
-///
-/// - `expected_size` is the initial stat length (used to choose the `<= 128 KiB`
-///   single-chunk fast path and detect concurrent mutation on size mismatch).
+/// Chunk and store a single file using baseline `profile_id = 1` (`128 / 512 / 2048 KiB`).
 pub fn chunk_and_store_file<R: Read>(
+    reader: R,
+    expected_size: u64,
+    store: &dyn BlobStore,
+) -> Result<ChunkedFile> {
+    chunk_and_store_file_with_profile(reader, expected_size, store, ChunkProfileParams::BASELINE)
+}
+
+/// Chunk and store a single file under an explicit `ChunkProfileParams` without `mmap`.
+pub fn chunk_and_store_file_with_profile<R: Read>(
     mut reader: R,
     expected_size: u64,
     store: &dyn BlobStore,
+    profile: ChunkProfileParams,
 ) -> Result<ChunkedFile> {
     if expected_size == 0 {
         let mut probe = [0u8; 1];
@@ -52,11 +83,29 @@ pub fn chunk_and_store_file<R: Read>(
         });
     }
 
-    // Small-file single-chunk fast path: bypass StreamCDC's 2 MiB internal buffer.
-    if expected_size <= u64::from(PROFILE1_MIN_SIZE) {
-        let cap = (expected_size as usize) + 1;
+    let (profile_id, single_chunk_threshold, cdc_bounds) = match profile {
+        ChunkProfileParams::FastCdcV2020 {
+            profile_id,
+            min_size,
+            avg_size,
+            max_size,
+            seed,
+        } => (profile_id, u64::from(min_size), Some((min_size, avg_size, max_size, seed))),
+        ChunkProfileParams::WholeFileControl { profile_id } => (profile_id, u64::from(u32::MAX), None),
+    };
+
+    // Single-chunk fast path (for FastCDC files `<= min_size` OR WholeFileControl).
+    if expected_size <= single_chunk_threshold {
+        let cap = usize::try_from(expected_size)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| {
+                LoomError::Wire(format!(
+                    "single-chunk size {expected_size} exceeds addressable memory"
+                ))
+            })?;
         let mut buf = Vec::with_capacity(cap);
-        let mut limited = reader.take(cap as u64);
+        let mut limited = reader.take(expected_size.saturating_add(1));
         limited.read_to_end(&mut buf)?;
         if buf.len() as u64 != expected_size {
             return Err(LoomError::Wire(format!(
@@ -75,12 +124,13 @@ pub fn chunk_and_store_file<R: Read>(
         let chunk_map = ChunkMap {
             file_digest,
             size: expected_size,
-            profile_id: PROFILE_FASTCDC_V2020_BASELINE,
+            profile_id,
             chunks: vec![ChunkEntry {
                 length: len,
                 chunk_digest,
             }],
         };
+        chunk_map.validate()?;
         return Ok(ChunkedFile {
             file_digest,
             size: expected_size,
@@ -92,14 +142,18 @@ pub fn chunk_and_store_file<R: Read>(
         });
     }
 
+    let (min_size, avg_size, max_size, seed) = cdc_bounds.ok_or_else(|| {
+        LoomError::Wire("whole-file control exceeded u32::MAX single-chunk size".to_owned())
+    })?;
+
     // Streaming FastCDC v2020 path (bounded reads, single pass for whole-file + per-chunk BLAKE3).
     let chunker = StreamCDC::with_level_and_seed(
         reader,
-        PROFILE1_MIN_SIZE as usize,
-        PROFILE1_AVG_SIZE as usize,
-        PROFILE1_MAX_SIZE as usize,
+        min_size as usize,
+        avg_size as usize,
+        max_size as usize,
         Normalization::Level1,
-        PROFILE1_SEED,
+        seed,
     );
 
     let mut whole_hasher = blake3::Hasher::new();
@@ -149,7 +203,7 @@ pub fn chunk_and_store_file<R: Read>(
     let chunk_map = ChunkMap {
         file_digest,
         size: total_read,
-        profile_id: PROFILE_FASTCDC_V2020_BASELINE,
+        profile_id,
         chunks,
     };
     chunk_map.validate()?;

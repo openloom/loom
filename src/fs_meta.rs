@@ -57,16 +57,21 @@ pub fn sync_file_barrier(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
-        if rc == -1 {
-            // Fall back to regular fsync only if F_FULLFSYNC is unsupported on this FS.
+        loop {
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+            if rc != -1 {
+                return Ok(());
+            }
             let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Fall back to regular fsync only if F_FULLFSYNC is unsupported on this FS.
             if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-                return file.sync_all();
+                return sync_file_regular(file);
             }
             return Err(err);
         }
-        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -94,11 +99,17 @@ pub fn sync_file_regular(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let rc = unsafe { libc::fsync(file.as_raw_fd()) };
-        if rc == -1 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            if rc != -1 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
-        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -330,6 +341,35 @@ pub fn check_structural_mode_and_flags(path: &Path, meta: &fs::Metadata) -> Resu
                     reason: format!("file has immutable/append-only BSD flags (0x{flags:x})"),
                     help: Some("Clear immutable/append flags (`chflags nouchg`) before syncing.".to_owned()),
                 });
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if meta.file_type().is_file() || meta.file_type().is_dir() {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            // `ioctl_iflags(2)`: Linux kernel writes a 32-bit `int` for `FS_IOC_GETFLAGS`.
+            const FS_IMMUTABLE_FL: libc::c_int = 0x0000_0010;
+            const FS_APPEND_FL: libc::c_int = 0x0000_0020;
+
+            if let Ok(f) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+            {
+                let mut flags: libc::c_int = 0;
+                let rc = unsafe { libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+                if rc == 0 && (flags & (FS_IMMUTABLE_FL | FS_APPEND_FL)) != 0 {
+                    return Err(LoomError::SyncPrecondition {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "entry has Linux immutable/append-only flags (0x{flags:x})"
+                        ),
+                        help: Some(
+                            "Clear immutable/append flags (`chattr -i -a`) before syncing."
+                                .to_owned(),
+                        ),
+                    });
+                }
             }
         }
         Ok(())

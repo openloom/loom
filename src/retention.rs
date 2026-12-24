@@ -266,6 +266,7 @@ pub fn lock_manifest(paths: &StorePaths, opts: LockOptions) -> Result<LockReport
             source_summary: Some(format_source_summary(&recipe.source)),
         };
 
+        crate::fs_meta::sync_dir_barrier(&paths.chunks_dir)?;
         cat.commit_snapshot(
             &snap,
             &acquired.built.trees,
@@ -517,6 +518,7 @@ pub(crate) fn fetch_one_locked_under_excl(
         source_summary: Some(format_source_summary(&recipe.source)),
     };
 
+    crate::fs_meta::sync_dir_barrier(&paths.chunks_dir)?;
     cat.commit_snapshot(
         &snap,
         &acquired.built.trees,
@@ -1121,7 +1123,8 @@ pub(crate) fn run_three_tier_gc_locked(
         let mut stmt = cat
             .conn()
             .prepare_cached(
-                "SELECT child_digest FROM tree_edges WHERE parent_kind = 1 AND parent_digest = ?1",
+                "SELECT child_digest FROM tree_edges
+                 WHERE parent_kind = 1 AND parent_digest = ?1 AND child_kind = 1",
             )
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
         for r in stmt
@@ -1254,7 +1257,7 @@ pub(crate) fn run_three_tier_gc_locked(
             for (kind, dig) in &dead_objects {
                 if *kind == KIND_TREE {
                     tx.execute(
-                        "DELETE FROM tree_edges WHERE parent_digest = ?1 OR child_digest = ?1",
+                        "DELETE FROM tree_edges WHERE parent_digest = ?1 OR (child_kind = 1 AND child_digest = ?1)",
                         params![dig.as_slice()],
                     )
                     .map_err(|e| LoomError::Catalog(e.to_string()))?;

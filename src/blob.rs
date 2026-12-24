@@ -98,13 +98,23 @@ impl BlobStore for LooseBlobStore {
             });
         }
 
-        tmp.as_file().sync_all()?;
-        fs::create_dir_all(&shard_dir)?;
+        crate::fs_meta::sync_file_regular(tmp.as_file())?;
+        let shard_created = match fs::create_dir(&shard_dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(_) => {
+                fs::create_dir_all(&shard_dir)?;
+                true
+            }
+        };
 
         match tmp.persist_noclobber(&final_path) {
             Ok(_) => {
                 set_readonly(&final_path)?;
-                sync_dir(&shard_dir)?;
+                crate::fs_meta::sync_dir_regular(&shard_dir)?;
+                if shard_created {
+                    crate::fs_meta::sync_dir_regular(&self.chunks_dir)?;
+                }
                 Ok(PutOutcome::Inserted)
             }
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -249,6 +259,207 @@ impl<R: Read> Read for VerifyingReader<R> {
     }
 }
 
+pub const SMALL_BLOB_THRESHOLD_BYTES: usize = 4096;
+
+/// Gate 2 `BlobStore` wrapper (RFC 0002 §6) that stores chunks `< 4 KiB` in a SQLite
+/// `small_blobs(digest BLOB PRIMARY KEY, bytes BLOB NOT NULL)` database while delegating larger
+/// chunks to `LooseBlobStore`. Transparent to wire digests and higher layers.
+pub struct SmallBlobsStore {
+    loose: LooseBlobStore,
+    db: std::sync::Mutex<rusqlite::Connection>,
+}
+
+impl SmallBlobsStore {
+    pub fn new(chunks_dir: PathBuf, tmp_dir: PathBuf, db_path: &Path) -> Result<Self> {
+        let loose = LooseBlobStore::new(chunks_dir, tmp_dir)?;
+        let conn = rusqlite::Connection::open(db_path)
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        // Match `LooseBlobStore`'s durability contract: `synchronous = FULL` (regular `fsync` per
+        // write) plus an explicit `flush_barrier()` (`PRAGMA fullfsync = ON` + WAL checkpoint +
+        // `sync_dir_barrier`) before publishing any snapshot reference.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = OFF;
+             CREATE TABLE IF NOT EXISTS small_blobs (
+                 digest BLOB PRIMARY KEY CHECK (length(digest) = 32),
+                 bytes  BLOB NOT NULL
+             );",
+        )
+        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(Self {
+            loose,
+            db: std::sync::Mutex::new(conn),
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Durable batch barrier (`F_FULLFSYNC` on macOS) matching `LooseBlobStore` + `sync_dir_barrier`.
+    pub fn flush_barrier(&self) -> Result<()> {
+        {
+            let conn = self.db.lock().unwrap();
+            conn.execute_batch(
+                "PRAGMA fullfsync = ON;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA fullfsync = OFF;",
+            )
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        }
+        crate::fs_meta::sync_dir_barrier(&self.loose.chunks_dir)?;
+        Ok(())
+    }
+
+    fn contains_small(&self, digest: ChunkDigest) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        let conn = self.db.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM small_blobs WHERE digest = ?1",
+                rusqlite::params![digest.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(found.is_some())
+    }
+
+    fn get_small(&self, digest: ChunkDigest) -> Result<Option<Vec<u8>>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.db.lock().unwrap();
+        conn.query_row(
+            "SELECT bytes FROM small_blobs WHERE digest = ?1",
+            rusqlite::params![digest.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| LoomError::Catalog(e.to_string()))
+    }
+}
+
+impl BlobStore for SmallBlobsStore {
+    fn put_if_absent(&self, expected: ChunkDigest, reader: &mut dyn Read) -> Result<PutOutcome> {
+        if self.contains(expected)? {
+            return Ok(PutOutcome::AlreadyPresent);
+        }
+        // Peek up to `SMALL_BLOB_THRESHOLD_BYTES` bytes to decide SQLite vs. loose file.
+        let mut head = Vec::with_capacity(SMALL_BLOB_THRESHOLD_BYTES);
+        {
+            let mut limited = reader.take(SMALL_BLOB_THRESHOLD_BYTES as u64);
+            limited.read_to_end(&mut head)?;
+        }
+        if head.len() < SMALL_BLOB_THRESHOLD_BYTES {
+            let actual = ChunkDigest::of_bytes(&head);
+            if actual != expected {
+                return Err(LoomError::DigestMismatch {
+                    kind: "small chunk",
+                    expected: expected.to_canonical(),
+                    actual: actual.to_canonical(),
+                });
+            }
+            let conn = self.db.lock().unwrap();
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO small_blobs (digest, bytes) VALUES (?1, ?2)",
+                    rusqlite::params![expected.as_bytes().as_slice(), head.as_slice()],
+                )
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            return Ok(if inserted > 0 {
+                PutOutcome::Inserted
+            } else {
+                PutOutcome::AlreadyPresent
+            });
+        }
+        let mut chained = io::Cursor::new(head).chain(reader);
+        self.loose.put_if_absent(expected, &mut chained)
+    }
+
+    fn open_read(&self, digest: ChunkDigest) -> Result<Box<dyn Read + Send>> {
+        if let Some(bytes) = self.get_small(digest)? {
+            let actual = ChunkDigest::of_bytes(&bytes);
+            if actual != digest {
+                return Err(LoomError::DigestMismatch {
+                    kind: "small chunk",
+                    expected: digest.to_canonical(),
+                    actual: actual.to_canonical(),
+                });
+            }
+            return Ok(Box::new(io::Cursor::new(bytes)));
+        }
+        self.loose.open_read(digest)
+    }
+
+    fn contains(&self, digest: ChunkDigest) -> Result<bool> {
+        {
+            let conn = self.db.lock().unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM small_blobs WHERE digest = ?1",
+                    rusqlite::params![digest.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            if n > 0 {
+                return Ok(true);
+            }
+        }
+        self.loose.contains(digest)
+    }
+
+    fn delete(&self, digest: ChunkDigest) -> Result<bool> {
+        {
+            let conn = self.db.lock().unwrap();
+            let n = conn
+                .execute(
+                    "DELETE FROM small_blobs WHERE digest = ?1",
+                    rusqlite::params![digest.as_bytes().as_slice()],
+                )
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            if n > 0 {
+                return Ok(true);
+            }
+        }
+        self.loose.delete(digest)
+    }
+
+    fn try_clone_into(&self, digest: ChunkDigest, dest_path: &Path) -> Result<CloneOutcome> {
+        // Packed SQLite rows cannot be CoW-cloned; caller streams them cleanly.
+        if self.contains_small(digest)? {
+            return Ok(CloneOutcome::Unsupported);
+        }
+        self.loose.try_clone_into(digest, dest_path)
+    }
+
+    fn list_all(&self) -> Result<Vec<ChunkDigest>> {
+        let mut out = self.loose.list_all()?;
+        {
+            let conn = self.db.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT digest FROM small_blobs")
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            for r in stmt
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(|e| LoomError::Catalog(e.to_string()))?
+            {
+                let v = r.map_err(|e| LoomError::Catalog(e.to_string()))?;
+                if let Ok(arr) = <[u8; 32]>::try_from(v) {
+                    out.push(ChunkDigest(arr));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+}
+
 fn is_reflink_unsupported(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::Unsupported {
         return true;
@@ -283,16 +494,7 @@ fn set_readonly(path: &Path) -> io::Result<()> {
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let f = File::open(dir)?;
-        f.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+    crate::fs_meta::sync_dir_regular(dir)
 }
 
 #[cfg(test)]
@@ -364,5 +566,46 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let err2 = corrupt_reader.read(&mut [0u8; 8]).unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn small_blobs_store_routes_under_4kib_to_sqlite_and_large_to_loose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SmallBlobsStore::new(
+            tmp.path().join("chunks"),
+            tmp.path().join("tmp"),
+            &tmp.path().join("small_blobs.sqlite"),
+        )
+        .unwrap();
+
+        let tiny = b"tiny payload under 4 KiB";
+        let tiny_dig = ChunkDigest::of_bytes(tiny);
+        let big = vec![0x5au8; 8192];
+        let big_dig = ChunkDigest::of_bytes(&big);
+
+        assert_eq!(
+            store.put_if_absent(tiny_dig, &mut tiny.as_slice()).unwrap(),
+            PutOutcome::Inserted
+        );
+        assert_eq!(
+            store.put_if_absent(big_dig, &mut big.as_slice()).unwrap(),
+            PutOutcome::Inserted
+        );
+        assert_eq!(
+            store
+                .try_clone_into(tiny_dig, &tmp.path().join("tiny.out"))
+                .unwrap(),
+            CloneOutcome::Unsupported
+        );
+        assert!(store.contains(tiny_dig).unwrap());
+        assert!(store.contains(big_dig).unwrap());
+        assert_eq!(store.list_all().unwrap().len(), 2);
+
+        let mut got_tiny = Vec::new();
+        store.open_read(tiny_dig).unwrap().read_to_end(&mut got_tiny).unwrap();
+        assert_eq!(got_tiny, tiny);
+
+        assert!(store.delete(tiny_dig).unwrap());
+        assert!(!store.contains(tiny_dig).unwrap());
     }
 }

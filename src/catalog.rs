@@ -948,26 +948,50 @@ fn insert_objects_and_indexes_tx(
         )
         .map_err(|e| LoomError::Catalog(e.to_string()))?;
 
-    // Pass 1: Insert all Tree objects first so child_digest FKs in `tree_edges` always succeed
-    // regardless of TreeDigest sort order.
+    // Pass 1: Insert all Tree objects first.
     for (td, _, bytes) in trees {
         obj_stmt
             .execute(params![KIND_TREE, td.as_bytes().as_slice(), bytes.as_slice()])
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
     }
-    // Pass 2: Insert `tree_edges` now that every parent and child Tree exists in `objects`.
+    // Pass 2: Insert all `tree_edges` (Dir = 1, File = 2, Symlink = 3 with NULL child_digest)
+    // matching RFC 0002 §4.
     for (td, tree, _) in trees {
         for entry in &tree.entries {
-            if let TreeEntryKind::Directory { tree_digest } = &entry.kind {
-                edge_stmt
-                    .execute(params![
-                        KIND_TREE,
-                        td.as_bytes().as_slice(),
-                        &entry.name,
-                        KIND_TREE,
-                        tree_digest.as_bytes().as_slice()
-                    ])
-                    .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            match &entry.kind {
+                TreeEntryKind::Directory { tree_digest } => {
+                    edge_stmt
+                        .execute(params![
+                            KIND_TREE,
+                            td.as_bytes().as_slice(),
+                            &entry.name,
+                            1u8,
+                            Some(tree_digest.as_bytes().as_slice())
+                        ])
+                        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+                }
+                TreeEntryKind::File { file_digest, .. } => {
+                    edge_stmt
+                        .execute(params![
+                            KIND_TREE,
+                            td.as_bytes().as_slice(),
+                            &entry.name,
+                            2u8,
+                            Some(file_digest.as_bytes().as_slice())
+                        ])
+                        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+                }
+                TreeEntryKind::Symlink { .. } => {
+                    edge_stmt
+                        .execute(params![
+                            KIND_TREE,
+                            td.as_bytes().as_slice(),
+                            &entry.name,
+                            3u8,
+                            Option::<&[u8]>::None
+                        ])
+                        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+                }
             }
         }
     }
@@ -1166,11 +1190,10 @@ CREATE TABLE tree_edges (
     parent_kind   INTEGER NOT NULL CHECK (parent_kind = 1),
     parent_digest BLOB    NOT NULL CHECK (length(parent_digest) = 32),
     entry_name    TEXT    NOT NULL,
-    child_kind    INTEGER NOT NULL CHECK (child_kind = 1),
-    child_digest  BLOB    NOT NULL CHECK (length(child_digest) = 32),
+    child_kind    INTEGER NOT NULL CHECK (child_kind IN (1, 2, 3)),
+    child_digest  BLOB    CHECK ((child_kind IN (1, 2) AND length(child_digest) = 32) OR (child_kind = 3 AND child_digest IS NULL)),
     PRIMARY KEY (parent_kind, parent_digest, entry_name),
-    FOREIGN KEY (parent_kind, parent_digest) REFERENCES objects(kind, digest) ON DELETE CASCADE,
-    FOREIGN KEY (child_kind, child_digest)   REFERENCES objects(kind, digest) ON DELETE CASCADE
+    FOREIGN KEY (parent_kind, parent_digest) REFERENCES objects(kind, digest) ON DELETE CASCADE
 );
 CREATE INDEX idx_tree_edges_child ON tree_edges (child_kind, child_digest);
 
