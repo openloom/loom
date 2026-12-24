@@ -1,66 +1,53 @@
 ---
-title: Loom as Infrastructure
-description: "Follow one compiler toolchain through Loom's four primitives: canonical directory hashes, FastCDC chunks, independent checkouts, and three-tier retention."
+title: Loom as infrastructure
+description: How a portable directory digest lets independent worktrees share local storage across versions.
 ---
 
 import LoomModelStory from '../../../components/LoomModelStory.astro';
 
-Most people reach for Loom to solve one problem: giving separate Git worktrees
-their own writable copies of a large SDK or test corpus.
-
-Like Git's blobs, trees, and refs, Loom's CLI sits on four small pieces. Step
-through one toolchain (`llvm-19.1` upgraded to `19.2` across `main/` and
-`fix-codegen/`) to see how those four pieces fit together on disk:
+What should a build record so someone else can run it against the same SDK?
+A version number can hide a repackaged release. An archive checksum changes
+when someone recompresses identical files. Loom records the directory the
+compiler will actually see.
 
 <LoomModelStory />
 
-## Why these four pieces compose cleanly
+## What the lockfile promises
 
-1. **One digest for a whole directory (`TreeDigest`).** Canonical trees hash
-   sorted UTF-8 paths, file contents, executable bits, and relative symlinks,
-   ignoring timestamps and archive compression. The same directory produces the
-   same `blake3` hash on macOS, Linux, and Windows, whether it came from
-   `.tar.zst`, `.zip`, or `loom ingest`.
-2. **Chunking stays local (`ChunkMap`).** Files up to `128 KiB` stay a single
-   blob and clone directly on APFS, XFS, btrfs, or Windows ReFS. Larger files
-   split with FastCDC (`128 / 512 / 2048 KiB`), so a small patch inside a
-   `48 MiB` binary reuses almost every chunk across versions without changing
-   how `loom.lock` addresses the tree.
-3. **Checkouts are ordinary writable files.** Loom never drops receipt files
-   into your workspace, never runs a daemon or FUSE mount, and never hardlinks
-   authoritative store blobs. Any compiler, editor, or `rm -rf` works as usual.
-4. **Retention is graph reachability.** Tier 1 pins (`loom pin`) and live
-   Tier 2 `loom.lock` files keep every chunk they reach alive. Only
-   unreferenced cache snapshots (Tier 3) expire under the `20 GiB` budget.
+A `TreeDigest` covers sorted UTF-8 names, file contents, executable bits and
+relative symlink targets. Timestamps and compression don’t count. Unpack the
+same directory from a ZIP file or ingest it locally with `loom ingest` and
+you get the same BLAKE3 digest.
 
-## Small tools you can build on top
+The digest says nothing about disk layout. Loom stores files up to `128 KiB`
+as single blobs. For larger files a `ChunkMap` lists the pieces in order.
+FastCDC looks for boundaries in the bytes themselves, with a `128 KiB`
+minimum, `512 KiB` target and `2 MiB` maximum. That’s why an insertion can
+move a boundary without changing the chunk that follows it.
 
-Because `loom lock`, `loom fetch --frozen`, `loom checkout --offline --frozen`,
-and `loom ingest` are plain CLI commands over one shared store, other workflows
-can build on Loom without turning Loom into a framework:
+## What a checkout owns
 
-- **Hydrating cold worktrees for coding agents.** Git handles source code; a
-  thin wrapper checks out locked SDKs and test corpora offline into each new
-  worktree and records the exact `TreeDigest` the attempt ran against.
-- **Immutable recordings or datasets with cheap editable forks.** Ingest raw
-  captures or benchmark inputs once, then let multiple cuts, reports, or
-  experiments reference the verified `blake3` tree without copying gigabytes.
-- **Disposable bug-repro fixtures.** Pin a tricky corpus once, check out two
-  writable copies in milliseconds, mutate one destructively, and fork a clean
-  third copy whenever you need it.
-- **Cross-platform release checks.** Lock a release tarball with
-  `platforms = ["linux", "macos", "windows"]` to catch Windows reserved names,
-  case collisions, and Unicode normalization collisions right on Linux or macOS.
-- **Local build matrices.** Check out combinations of compiler versions and
-  input corpora into isolated directories and compare output trees with exact
-  input hashes.
+A checkout can share disk blocks with the store, but never a writable inode.
+On a filesystem that supports cloning, a write gives the checkout private
+blocks. Otherwise Loom makes a verified copy. Neither path requires a daemon,
+a mount or a receipt file in your project.
 
-## Intentionally out of scope
+Deleting the checkout leaves the lockfile intact. Conversely, deleting the
+lockfile doesn’t touch the checkout. A pin or another live lockfile still
+protects every chunk it reaches. Unreferenced snapshots can age out under the
+[cache budget](/guides/where-did-my-disk-space-go/), `20 GiB` by default.
 
-- **Package solving and build scripts.** Keep Cargo, pnpm, or Make for
-  dependency resolution and builds.
-- **Background daemons and remote sync.** Cross-machine sharing happens through
-  `loom.toml` / `loom.lock` or explicit archive handoffs verified by
-  `TreeDigest`.
-- **Sparse VM disk images.** Loom materializes dense ordinary files and enforces
-  archive bomb limits (`16 GiB`, `100×` expansion).
+## Use a digest as a build input
+
+- **Reproduce a compiler bug.** Pin the failing corpus, then check it out
+  twice. Minimize one copy while the other runs the original test.
+- **Start a fresh worktree.** Fetch locked SDKs once with `loom fetch --frozen`.
+  Run `loom checkout` offline in each new worktree and record the digest
+  alongside the Git revision. [Try it with two worktrees.](/guides/two-worktrees-one-sdk/)
+- **Check a release before shipping it.** Declare Linux, macOS and Windows
+  in `platforms` to catch reserved names, case collisions and Unicode
+  normalization conflicts on your development machine.
+
+Your package manager still chooses versions and your build tool runs the
+build. Loom handles the files between those steps. See [when to use something
+else](/compare/) for remote sync and sparse disk images.

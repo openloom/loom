@@ -1,7 +1,3 @@
-/* Typographic, restraint-first styling for Loom docs and interactive studies.
-   Hierarchy comes from typography, spacing, alignment, and hairline rules —
-   never nested card boxes or badge soup. */
-
 :root {
   /* Starlight already flips --sl-color-white (primary ink) and --sl-color-black
      (page background) between dark and light themes. */
@@ -13,8 +9,8 @@
   --loom-seg-pin: #8b5cf6;
   --loom-seg-cache: #64748b;
   --loom-seg-eligible: #f59e0b;
-  --loom-seg-kept: #10b981;
-  --loom-seg-danger: #ef4444;
+  --loom-change: #ffba73;
+  --loom-danger: #ff9696;
 }
 
 :root[data-theme="light"] {
@@ -24,8 +20,8 @@
   --loom-seg-pin: #7c3aed;
   --loom-seg-cache: #64748b;
   --loom-seg-eligible: #d97706;
-  --loom-seg-kept: #059669;
-  --loom-seg-danger: #dc2626;
+  --loom-change: #9d4600;
+  --loom-danger: #b11f27;
 }
 
 /* Baseline 2026 typographic polish: balanced headings, pretty prose wrapping
@@ -64,6 +60,7 @@
 }
 
 .loom-study {
+  container-type: inline-size;
   margin: 2rem 0;
   padding: 1.5rem 0;
   border-top: 1px solid var(--loom-hairline);
@@ -89,7 +86,8 @@
 
 .loom-study-tabs {
   display: inline-flex;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
   border-bottom: 1px solid var(--loom-hairline);
 }
 
@@ -106,7 +104,7 @@
   cursor: pointer;
 }
 
-.loom-study-tab[aria-selected="true"] {
+.loom-study-tab[aria-pressed="true"] {
   color: var(--loom-ink);
   border-bottom-color: var(--loom-seg-project);
   font-weight: 600;
@@ -136,7 +134,6 @@
   height: 100%;
   border-radius: 2px;
   transition: opacity 140ms ease, filter 140ms ease, background 140ms ease;
-  cursor: pointer;
 }
 
 .loom-seg[data-tier="project"] {
@@ -277,7 +274,7 @@
 }
 
 .loom-metric-value.is-eligible {
-  color: var(--loom-seg-eligible);
+  color: var(--loom-change);
 }
 
 .loom-matrix-table {
@@ -318,8 +315,8 @@
   margin: 0;
   padding: 1rem 1.15rem;
   background: var(--sl-color-bg-nav);
-  border-left: 2px solid var(--loom-hairline);
-  font-family: var(--sl-font-mono);
+
+  font-family: var(--sl-font-mono, var(--sl-font-system-mono));
   font-size: 0.82rem;
   line-height: 1.5;
   overflow-x: auto;
@@ -357,708 +354,190 @@
   display: none !important;
 }
 
-/* Study 2: Independent files & physical extents */
-.loom-controls-bar {
+.loom-link-row,
+.loom-nav,
+.loom-options,
+.loom-options label {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.65rem 1.25rem;
-  margin-bottom: 1.1rem;
-  font-size: 0.82rem;
+  gap: 0.5rem 1rem;
 }
 
-.loom-control-group {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 0.9rem;
-}
+.loom-link-row { font-size: 0.92rem; }
 
-.loom-control-label {
-  color: var(--loom-muted);
-  font-size: 0.76rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-weight: 600;
-}
-
-.loom-seg-btn {
-  appearance: none;
-  background: none;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  padding: 0.2rem 0;
-  font: inherit;
-  font-size: 0.84rem;
-  color: var(--loom-muted);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.loom-seg-btn[aria-pressed="true"] {
-  color: var(--loom-ink);
-  border-bottom-color: var(--loom-seg-project);
-  font-weight: 600;
-}
-
-.loom-seg-btn[data-danger="true"][aria-pressed="true"] {
-  border-bottom-color: var(--loom-seg-danger);
-}
-
-.loom-action-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1.1rem;
-  padding: 0.6rem 0;
-  margin-bottom: 1rem;
-  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 60%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--loom-hairline) 60%, transparent);
-  font-size: 0.84rem;
-}
-
-.loom-action-btn {
-  appearance: none;
-  background: var(--loom-surface);
-  border: 1px solid var(--loom-hairline);
-  border-radius: 3px;
-  padding: 0.3rem 0.65rem;
-  font: inherit;
-  font-size: 0.82rem;
-  font-weight: 500;
-  color: var(--loom-ink);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.loom-action-btn:hover {
-  border-color: var(--loom-seg-project);
-}
-
-.loom-action-btn[aria-pressed="true"] {
-  border-color: var(--loom-seg-eligible);
-  background: color-mix(in srgb, var(--loom-seg-eligible) 16%, transparent);
-}
-
-.loom-lanes {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1.25rem;
-  margin-bottom: 1.1rem;
-}
-
-@media (max-width: 640px) {
-  .loom-lanes {
-    grid-template-columns: 1fr;
-    gap: 0.9rem;
-  }
-}
-
-.loom-lane {
-  padding-top: 0.5rem;
-  border-top: 2px solid var(--loom-hairline);
-}
-
-.loom-lane[data-status="clean"] {
-  border-top-color: var(--loom-seg-project);
-}
-
-.loom-lane[data-status="private"] {
-  border-top-color: var(--loom-seg-eligible);
-}
-
-.loom-lane[data-status="corrupted"] {
-  border-top-color: var(--loom-seg-danger);
-}
-
-.loom-lane-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 0.5rem;
-  margin-bottom: 0.35rem;
-}
-
-.loom-lane-name {
-  font-weight: 600;
+.loom-story {
+  container-type: inline-size;
+  margin: 1.5rem 0;
   font-size: 0.9rem;
-}
-
-.loom-lane-tag {
-  font-family: var(--sl-font-mono);
-  font-size: 0.74rem;
-  color: var(--loom-muted);
-  white-space: nowrap;
-}
-
-.loom-lane-tag.is-danger {
-  color: var(--loom-seg-danger);
-  font-weight: 600;
-}
-
-.loom-lane-tag.is-changed {
-  color: var(--loom-seg-eligible);
-  font-weight: 600;
-}
-
-.loom-lane-path {
-  font-family: var(--sl-font-mono);
-  font-size: 0.76rem;
-  color: var(--loom-muted);
-  margin-bottom: 0.45rem;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.loom-lane-content {
-  font-family: var(--sl-font-mono);
-  font-size: 0.8rem;
-  padding: 0.45rem 0.6rem;
-  background: var(--loom-surface);
-  margin-bottom: 0.45rem;
-  white-space: nowrap;
-  overflow-x: auto;
-}
-
-.loom-lane-meta {
-  display: flex;
-  justify-content: space-between;
-  font-size: 0.76rem;
-  color: var(--loom-muted);
-  font-family: var(--sl-font-mono);
-}
-
-.loom-extents {
-  padding-top: 0.85rem;
-  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 65%, transparent);
-}
-
-.loom-extents-head {
-  font-size: 0.76rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--loom-muted);
-  margin-bottom: 0.55rem;
-}
-
-.loom-extent-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-}
-
-.loom-extent-row {
-  display: grid;
-  grid-template-columns: 7.5rem 1fr auto;
-  align-items: center;
-  gap: 0.75rem;
-  font-size: 0.8rem;
-}
-
-@media (max-width: 640px) {
-  .loom-extent-row {
-    grid-template-columns: 1fr;
-    gap: 0.2rem;
-  }
-}
-
-.loom-extent-id {
-  font-family: var(--sl-font-mono);
-  font-size: 0.76rem;
-  color: var(--loom-muted);
-  white-space: nowrap;
-}
-
-.loom-extent-blocks {
-  display: flex;
-  gap: 2px;
-  height: 16px;
-}
-
-.loom-extent-block {
-  flex: 1 1 0;
-  border-radius: 2px;
-  background: var(--loom-seg-project);
-  opacity: 0.85;
-}
-
-.loom-extent-block[data-kind="private"] {
-  background: var(--loom-seg-eligible);
-  opacity: 0.95;
-}
-
-.loom-extent-block[data-kind="corrupted"] {
-  background: var(--loom-seg-danger);
-  opacity: 0.95;
-}
-
-.loom-extent-owners {
-  font-size: 0.78rem;
-  color: var(--loom-muted);
-  white-space: nowrap;
-}
-
-.loom-extent-owners.is-danger {
-  color: var(--loom-seg-danger);
-  font-weight: 600;
-}
-
-/* Presentation-grade inline SVG figures (Typebook / Axiomatic editorial grammar) */
-.loom-figure {
-  margin: 1.75rem 0 2.25rem;
-  padding: 1.25rem 0 1rem;
-  border-top: 1px solid var(--loom-hairline);
-  border-bottom: 1px solid var(--loom-hairline);
-}
-
-.loom-figure-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem 1.25rem;
-  margin-bottom: 0.9rem;
-}
-
-.loom-figure-title {
-  font-size: 0.96rem;
-  font-weight: 600;
+  line-height: 1.5;
   color: var(--loom-ink);
-}
-
-.loom-slider-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.65rem;
-  font-size: 0.82rem;
-  color: var(--loom-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.loom-slider-label strong {
-  color: var(--loom-ink);
-  font-weight: 600;
-  min-width: 4.2rem;
-  display: inline-block;
-}
-
-.loom-slider-label input[type="range"] {
-  width: 140px;
-  accent-color: var(--loom-seg-project);
-  cursor: pointer;
-}
-
-.loom-svg {
-  display: block;
-  width: 100%;
-  height: auto;
-  overflow: visible;
-  font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
-}
-
-.loom-figure figcaption {
-  margin-top: 0.85rem;
-  font-size: 0.84rem;
-  line-height: 1.5;
-  color: var(--loom-muted);
-  text-wrap: pretty;
-}
-
-.loom-figure figcaption code {
-  font-size: 0.82rem;
-  white-space: nowrap;
-}
-
-.loom-svg-kicker,
-.loom-svg-kicker text {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  fill: var(--loom-muted);
-}
-
-.loom-svg-kicker-accent {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  fill: var(--loom-seg-project);
-}
-
-.loom-svg-subkicker,
-.loom-svg-subkicker text {
-  font-size: 11px;
-  fill: var(--loom-muted);
-  opacity: 0.85;
-}
-
-.loom-svg-rule,
-.loom-svg-rule path {
-  stroke: var(--loom-hairline);
-  stroke-width: 1;
-  fill: none;
-}
-
-.loom-svg-boundary {
-  stroke: var(--loom-hairline);
-  stroke-width: 1.2;
-}
-
-.loom-svg-boundary-label {
-  font-size: 11px;
-  fill: var(--loom-muted);
-  font-style: italic;
-}
-
-.loom-svg-node-title {
-  font-size: 14.5px;
-  font-weight: 650;
-  fill: var(--loom-ink);
-}
-
-.loom-svg-kind {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
-  fill: var(--loom-muted);
-}
-
-.loom-svg-mono {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 12px;
-  fill: var(--loom-ink);
-}
-
-.loom-svg-mono-strong {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 12.5px;
-  font-weight: 600;
-  fill: var(--loom-ink);
-}
-
-.loom-svg-hash {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 12px;
-  fill: var(--loom-seg-project);
-}
-
-.loom-svg-flag {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 11px;
-  font-weight: 600;
-  fill: var(--loom-seg-kept);
-}
-
-.loom-svg-muted {
-  font-size: 11.5px;
-  fill: var(--loom-muted);
-}
-
-.loom-svg-tier-pin {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  fill: var(--loom-seg-pin);
-}
-
-.loom-svg-tier-project {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  fill: var(--loom-seg-project);
-}
-
-.loom-svg-tier-cache {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  fill: var(--loom-seg-cache);
-}
-
-.loom-svg-rail-accent {
-  stroke: var(--loom-seg-project);
-  stroke-width: 2;
-}
-
-.loom-svg-rail-pin {
-  stroke: var(--loom-seg-pin);
-  stroke-width: 2;
-}
-
-.loom-svg-rail-cache {
-  stroke: var(--loom-seg-cache);
-  stroke-width: 2;
-}
-
-.loom-svg-edge {
-  stroke: var(--loom-muted);
-  stroke-width: 1.35;
-}
-
-.loom-svg-edge-accent {
-  stroke: var(--loom-seg-project);
-  stroke-width: 1.45;
-}
-
-.loom-svg-edge-pin {
-  stroke: var(--loom-seg-pin);
-  stroke-width: 1.45;
-}
-
-.loom-svg-edge-cache {
-  stroke: var(--loom-seg-cache);
-  stroke-width: 1.35;
-}
-
-.loom-svg-edge-warn {
-  stroke: var(--loom-seg-eligible);
-  stroke-width: 1.6;
-}
-
-.loom-svg-blob-single {
-  fill: color-mix(in srgb, var(--loom-seg-project) 11%, transparent);
-  stroke: color-mix(in srgb, var(--loom-seg-project) 45%, transparent);
-  stroke-width: 1;
-}
-
-.loom-svg-blob-multi {
-  fill: color-mix(in srgb, var(--loom-seg-pin) 11%, transparent);
-  stroke: color-mix(in srgb, var(--loom-seg-pin) 45%, transparent);
-  stroke-width: 1;
-}
-
-.loom-svg-blob-evictable {
-  fill: color-mix(in srgb, var(--loom-seg-eligible) 10%, transparent);
-  stroke: color-mix(in srgb, var(--loom-seg-eligible) 55%, transparent);
-  stroke-width: 1;
-}
-
-.loom-cdc-reused {
-  fill: var(--loom-seg-project);
-  opacity: 0.82;
-}
-
-.loom-cdc-base {
-  fill: var(--loom-seg-cache);
-  opacity: 0.35;
-}
-
-.loom-cdc-changed-local {
-  fill: var(--loom-seg-eligible);
-  opacity: 0.95;
-}
-
-.loom-cdc-changed-bad {
-  fill: var(--loom-seg-danger);
-  opacity: 0.85;
-}
-
-.loom-cdc-link {
-  stroke: var(--loom-seg-project);
-  stroke-width: 1;
-  opacity: 0.38;
-}
-
-.loom-svg-accent-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  fill: var(--loom-seg-project);
-}
-
-.loom-svg-danger-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  fill: var(--loom-seg-danger);
-}
-
-.loom-svg-accent-small {
-  font-size: 11px;
-  font-weight: 600;
-  fill: var(--loom-seg-project);
-}
-
-.loom-svg-warn-small {
-  font-size: 11px;
-  font-weight: 600;
-  fill: var(--loom-seg-eligible);
-}
-
-.loom-svg-rail-warn {
-  stroke: var(--loom-seg-eligible);
-  stroke-width: 2;
-}
-
-.loom-svg-rail-danger {
-  stroke: var(--loom-seg-danger);
-  stroke-width: 2.2;
-}
-
-.loom-svg-edge-danger {
-  stroke: var(--loom-seg-danger);
-  stroke-width: 1.6;
-}
-
-.loom-svg-edge-dim {
-  stroke: var(--loom-hairline);
-  stroke-width: 1.1;
-  stroke-dasharray: 3 3;
-  opacity: 0.6;
-}
-
-.loom-svg-blob-danger {
-  fill: color-mix(in srgb, var(--loom-seg-danger) 12%, transparent);
-  stroke: color-mix(in srgb, var(--loom-seg-danger) 65%, transparent);
-  stroke-width: 1.2;
-}
-
-.loom-svg-blob-cache {
-  fill: color-mix(in srgb, var(--loom-seg-cache) 10%, transparent);
-  stroke: color-mix(in srgb, var(--loom-seg-cache) 45%, transparent);
-  stroke-width: 1;
-}
-
-/* Unified 4-step story container */
-.loom-story {
-  margin: 1.75rem 0 2.25rem;
-  padding: 0 0 1rem;
-  border-top: 1px solid var(--loom-hairline);
-  border-bottom: 1px solid var(--loom-hairline);
-}
-
-.loom-story-steps {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-bottom: 1px solid var(--loom-hairline);
-}
-
-@media (max-width: 640px) {
-  .loom-story-steps {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.loom-step-tab {
+.loom-story [hidden] { display: none; }
+.loom-story code { font: inherit; font-size: 0.92em; font-family: var(--sl-font-mono, var(--sl-font-system-mono)); }
+.loom-story button {
   appearance: none;
-  background: none;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  padding: 0.75rem 0.65rem;
-  margin-bottom: -1px;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
   font: inherit;
-  font-size: 0.85rem;
+  border: none;
+  background: none;
   color: var(--loom-muted);
   cursor: pointer;
+  padding: 0.45rem 0;
+}
+
+.loom-story button:enabled:hover { color: var(--sl-color-text-accent); }
+.loom-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.5rem;
+  font-size: 0.86rem;
+}
+
+.loom-steps button {
+  border-bottom: 2px solid var(--loom-hairline);
   text-align: left;
 }
 
-.loom-step-tab:hover {
+.loom-steps [aria-current],
+.loom-options [aria-pressed='true'] {
   color: var(--loom-ink);
+  font-weight: 650;
+  border-color: var(--sl-color-text-accent);
 }
 
-.loom-step-tab[aria-selected="true"] {
-  color: var(--loom-ink);
-  border-bottom-color: var(--loom-seg-project);
+.loom-story .loom-prompt { margin: 1.1rem 0; }
+.loom-options { font-size: 0.84rem; margin-bottom: 1.2rem; }
+.loom-options button { border-bottom: 2px solid transparent; padding-block: 0.15rem; }
+.loom-options label { gap: 0.3rem; }
+.loom-story :is(input, label) { cursor: pointer; accent-color: var(--sl-color-text-accent); }
+.loom-story input { margin: 0; }
+.loom-story output { min-width: 3.2rem; }
+.loom-grid {
+  --gap: 7%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  column-gap: var(--gap);
+  position: relative;
+  font-size: clamp(0.82rem, 2.15cqi, 0.94rem);
+}
+
+.loom-grid section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  position: relative;
+  min-width: 0;
+}
+
+.loom-grid h3 {
+  font-size: 0.79rem;
   font-weight: 600;
-}
-
-.loom-step-num {
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 0.75rem;
-  opacity: 0.7;
-}
-
-.loom-story-bar {
-  padding: 0.7rem 0.25rem;
-  margin-bottom: 0.5rem;
-  border-bottom: 1px solid color-mix(in srgb, var(--loom-hairline) 55%, transparent);
-  font-size: 0.83rem;
   color: var(--loom-muted);
-}
-
-.loom-bar-cmd code {
-  font-size: 0.82rem;
-  color: var(--loom-ink);
-}
-
-.loom-story-ctrl-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1.25rem;
-}
-
-.loom-inline-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  font-family: var(--sl-font-mono, ui-monospace, monospace);
-  font-size: 0.78rem;
-  color: var(--loom-ink);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.loom-story-svg {
-  margin: 0.5rem 0;
-}
-
-.loom-story-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.75rem 1.5rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 55%, transparent);
-}
-
-.loom-story-takeaway {
   margin: 0;
-  flex: 1 1 280px;
-  font-size: 0.88rem;
-  line-height: 1.5;
-  color: var(--loom-ink);
-  text-wrap: pretty;
+  text-wrap: balance;
 }
 
-.loom-story-takeaway code {
-  font-size: 0.83rem;
-  white-space: nowrap;
-}
-
-.loom-story-nav {
-  display: inline-flex;
-  gap: 0.65rem;
-  flex-shrink: 0;
-}
-
-.loom-nav-btn {
-  appearance: none;
+.loom-grid section > :is([data-port], .loom-tree) {
   background: var(--loom-surface);
   border: 1px solid var(--loom-hairline);
+  padding: 0.6rem;
   border-radius: 3px;
-  padding: 0.28rem 0.65rem;
-  font: inherit;
-  font-size: 0.8rem;
-  color: var(--loom-ink);
-  cursor: pointer;
+  overflow-wrap: anywhere;
+  font-weight: 550;
 }
 
-.loom-nav-btn:disabled {
-  opacity: 0.38;
-  cursor: default;
-}
-
-/* Compact front-door two-column contrast table */
-.loom-link-row {
+.loom-grid section > label {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
-  margin: 1rem 0 0;
-  font-size: 0.92rem;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 1;
+}
+
+.loom-grid [data-port] > code, .loom-grid small { display: block; }
+.loom-grid strong[data-port] > code { display: inline; }
+.loom-grid [data-port] > code { white-space: normal; line-height: 1.55; }
+.loom-grid small { color: var(--loom-muted); font-size: 0.8rem; font-weight: 400; }
+.loom-grid small code { color: inherit; }
+.loom-grid .loom-tree > code,
+.loom-grid [data-port='tree'] > code {
+  padding: 0.35rem 0.6rem;
+  margin-inline: calc(-0.6rem - 1px);
+  border-top: 1px solid var(--loom-hairline);
+}
+.loom-grid strong[data-port] {
+  display: block;
+  padding: 0.6rem;
+  margin: calc(-0.6rem - 1px) calc(-0.6rem - 1px) 0;
+}
+.loom-grid .loom-tree > code { display: block; }
+.loom-grid:has(.loom-tree) section:not(:last-of-type) > :nth-child(3) { margin-top: auto; }
+.loom-grid [data-port='recipe'] { margin-bottom: 1rem; }
+.loom-grid [data-port='tree'] { margin-block: auto; }
+.loom-grid :is([data-port='main'], [data-port='fix'], [data-port='store']) small {
+  font-family: var(--sl-font-mono, var(--sl-font-system-mono));
+  font-size: 0.75rem;
+}
+
+/* The dashed cut separates the canonical digest from local storage choices. */
+.loom-grid:has([data-port='blob'])::after {
+  content: '';
+  position: absolute;
+  inset: 0 32.1667% 0 auto;
+  border-inline-start: 1px dashed var(--loom-muted);
+  opacity: 0.65;
+}
+
+.loom-grid svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  stroke: var(--loom-muted);
+  stroke-width: 1.4;
+  fill: none;
+}
+
+.loom-grid .inactive { stroke-dasharray: 3 4; opacity: 0.32; }
+.loom-grid [data-active='false'] { background: transparent; color: var(--loom-muted); }
+.loom-grid [data-size][data-active='false'] small { color: var(--loom-change); font-weight: 650; }
+.loom-grid .corrupt, .loom-grid .corrupt small { color: var(--loom-danger); border-color: currentColor; }
+.loom-chunks { display: grid; grid-template-columns: repeat(24, 1fr); gap: 1px; margin-block: 0.35rem; }
+.loom-chunks i { height: 0.36rem; background: var(--loom-seg-project); }
+.loom-chunks .inserted { background: var(--loom-seg-eligible); }
+.loom-story .loom-result { margin: 1.2rem 0 0; text-wrap: pretty; }
+.loom-nav { justify-content: space-between; margin-top: 0.5rem; }
+.loom-nav button { color: var(--sl-color-text-accent); }
+.loom-nav button:disabled { visibility: hidden; }
+
+@container (max-width: 36rem) {
+  .loom-steps { grid-template-columns: repeat(2, 1fr); }
+  .loom-grid { grid-template-columns: minmax(0, 1fr); padding-inline: 34px; row-gap: 2rem; }
+  .loom-grid section { gap: 0.45rem; }
+  .loom-grid [data-port='tree'] { margin: 0; }
+  .loom-grid:has([data-port='blob'])::after { display: none; }
+  .loom-grid:has([data-port='blob']) section:last-of-type::before {
+    content: '';
+    position: absolute;
+    inset: -1rem 0 auto;
+    border-top: 1px dashed var(--loom-muted);
+  }
+}
+
+@container (max-width: 33rem) {
+  .loom-roots-table :is(th, td), .loom-matrix-table :is(th, td) {
+    font-size: 0.75rem;
+    padding-inline: 0.15rem;
+    overflow-wrap: anywhere;
+  }
+  .loom-roots-table th { letter-spacing: normal; text-transform: none; }
+  .loom-root-kind { display: block; margin-left: 0; }
+  .loom-root-check { gap: 0.15rem; }
+  .loom-matrix-table th.dot-col { writing-mode: vertical-rl; width: 1.1rem; }
+  .loom-matrix-table td.dot-col { width: 1.1rem; }
+  .loom-matrix-table .num { white-space: nowrap; }
+  .loom-summary-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; }
+  .loom-metric-value { font-size: 0.86rem; }
 }

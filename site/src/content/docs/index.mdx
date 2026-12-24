@@ -1,44 +1,39 @@
 ---
-title: Give each worktree its own copy of a large SDK
-description: Ordinary writable file trees for SDKs, test corpora, and archives, backed by one daemonless local store.
+title: Give each worktree its own writable SDK
+description: Check out independent copies of SDKs, test corpora, and archives from one local store.
 ---
 
 import LoomModelStory from '../../components/LoomModelStory.astro';
 
-Two Git worktrees, two coding agents, or two test runs often need the same
-multi-gigabyte compiler SDK, test corpus, or unpacked release archive. Loom
-stores repeated chunks once in `~/.loom/store` and checks out ordinary writable
-files into each directory, with no daemon, account, or virtual filesystem.
+Edit a compiler header in `fix-codegen/` while a build runs in `main/`.
+The build still sees the original. Loom gives each worktree ordinary files
+and stores the chunks they have in common once in `~/.loom/store`.
+
+## One compiler, two worktrees
+
+<LoomModelStory />
+
+## Check out the SDK offline
+
+With an archive named `llvm` in [loom.toml](/guides/two-worktrees-one-sdk/),
+lock and fetch it once. Then check it out into either worktree without a
+network connection or a running daemon.
 
 ```sh
 loom lock
 loom fetch --frozen
+loom checkout --offline --frozen lock:llvm .tools/llvm
 loom checkout --offline --frozen lock:llvm ../fix-codegen/.tools/llvm
 ```
 
-Edit or delete any file in `../fix-codegen/.tools/llvm`. Other worktrees and
-your store stay untouched.
-
 <div class="loom-link-row">
-  <a href="/getting-started/">First five minutes →</a>
-  <a href="/guides/loom-as-infrastructure/">Loom as infrastructure →</a>
-  <a href="/compare/">When to use something else →</a>
+  <a href="/getting-started/">First five minutes</a>
+  <a href="/guides/loom-as-infrastructure/">Loom as infrastructure</a>
+  <a href="/compare/">When to use something else</a>
 </div>
 
-## See the whole model in four steps
+## Working with the store
 
-Follow one compiler toolchain (`llvm-19.1` upgraded to `19.2`) through hashing,
-independent checkouts, chunk reuse, and cleanup:
-
-<LoomModelStory />
-
-## Operational guides
-
-- [Two Worktrees, One SDK](/guides/two-worktrees-one-sdk/): lock an archive in
-  `loom.toml` and hydrate parallel worktrees offline.
-- [Where Did My Disk Space Go?](/guides/where-did-my-disk-space-go/): how
-  shared chunks, overlap matrices, and what-if cleanup previews work.
-- [Should I Sync My Build Directory?](/guides/sync-build-directory/): what
-  `loom sync` changes about timestamps, inodes, hardlinks, and host metadata.
-- [Upgrades and Store Compatibility](/guides/store-upgrades/): schema version
-  checks and what `loom catalog rebuild` restores.
+- [Estimate what cleanup would reclaim](/guides/where-did-my-disk-space-go/)
+- [Decide whether to sync a build directory](/guides/sync-build-directory/)
+- [Upgrade Loom or rebuild the catalog](/guides/store-upgrades/)

@@ -8,40 +8,39 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
 
 <section class="loom-study not-content" id={studyId} aria-label="Interactive shared-storage study">
   <div class="loom-study-head">
-    <h3 class="loom-study-title">Shared disk accounting preview</h3>
-    <div class="loom-study-tabs" role="tablist" aria-label="View mode">
-      <button type="button" class="loom-study-tab" role="tab" data-view="whatif" aria-selected="true">
-        What-if cleanup
+    <h3 class="loom-study-title">What could cleanup reclaim?</h3>
+    <div class="loom-study-tabs" role="group" aria-label="View mode">
+      <button type="button" class="loom-study-tab" data-view="whatif" aria-pressed="true">
+        Drop roots
       </button>
-      <button type="button" class="loom-study-tab" role="tab" data-view="matrix" aria-selected="false">
-        Overlap matrix
+      <button type="button" class="loom-study-tab" data-view="matrix" aria-pressed="false">
+        Overlap
       </button>
-      <button type="button" class="loom-study-tab" role="tab" data-view="terminal" aria-selected="false">
-        Terminal view
+      <button type="button" class="loom-study-tab" data-view="terminal" aria-pressed="false">
+        Text
       </button>
     </div>
   </div>
 
   <div class="loom-presets">
-    <span>Try:</span>
-    <button type="button" class="loom-preset-btn" data-preset="main">Drop compiler-main only</button>
-    <button type="button" class="loom-preset-btn" data-preset="both-compilers">Drop compiler-main + compiler-next</button>
-    <button type="button" class="loom-preset-btn" data-preset="cache-only">Prune cache only</button>
+    <button type="button" class="loom-preset-btn" data-preset="main">Drop main</button>
+    <button type="button" class="loom-preset-btn" data-preset="both-compilers">Drop both compilers</button>
+    <button type="button" class="loom-preset-btn" data-preset="cache-only">Prune cache</button>
     <button type="button" class="loom-preset-btn" data-preset="clear">Reset</button>
   </div>
 
   <div class="loom-measure-label-row">
-    <span>Distinct stored chunks — <strong>6.8 GiB</strong> total (5.8 GiB protected · 1.0 GiB cache)</span>
-    <span data-bar-hint>Select roots below to see what becomes eligible</span>
+    <span>Example store: <strong>6.8 GiB</strong></span>
+    <span data-bar-hint></span>
   </div>
 
   <div class="loom-measure-bar" data-bar role="img" aria-label="Partitioned store chunk measure"></div>
 
   <div class="loom-legend">
-    <span><i class="loom-swatch" style="background: var(--loom-seg-project)"></i>Protected by projects (5.0 GiB)</span>
-    <span><i class="loom-swatch" style="background: var(--loom-seg-pin)"></i>Pinned only (0.8 GiB)</span>
-    <span><i class="loom-swatch" style="background: var(--loom-seg-cache)"></i>Cache only (1.0 GiB)</span>
-    <span><i class="loom-swatch" style="background: var(--loom-seg-eligible)"></i>Newly eligible for cleanup</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-project)"></i>Project</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-pin)"></i>Pin only</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-cache)"></i>Cache only</span>
+    <span><i class="loom-swatch" style="background: var(--loom-seg-eligible)"></i>Eligible</span>
   </div>
 
   <div data-panel="whatif">
@@ -49,7 +48,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       <table class="loom-roots-table">
         <thead>
           <tr>
-            <th>Root</th>
+            <th>Drop root</th>
             <th class="num">Files</th>
             <th class="num">Chunks</th>
             <th class="num">Only here</th>
@@ -63,15 +62,15 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
 
     <div class="loom-summary-metrics">
       <div>
-        <span class="loom-metric-label">Newly eligible for cleanup</span>
+        <span class="loom-metric-label">Eligible</span>
         <span class="loom-metric-value is-eligible" data-metric-eligible>0 B</span>
       </div>
       <div>
-        <span class="loom-metric-label">Still protected by remaining roots</span>
+        <span class="loom-metric-label">Still protected</span>
         <span class="loom-metric-value" data-metric-protected>5.8 GiB</span>
       </div>
       <div>
-        <span class="loom-metric-label">Removed by this preview</span>
+        <span class="loom-metric-label">Deleted</span>
         <span class="loom-metric-value">0 B</span>
       </div>
     </div>
@@ -101,8 +100,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       </table>
     </div>
     <div class="loom-summary-prose" data-matrix-note>
-      Every row is a disjoint set of stored chunks, so the right column adds up cleanly.
-      Toggle roots in <strong>What-if cleanup</strong> to watch rows turn eligible only when every dot in that row is selected.
+      Each dot marks a root that uses these chunks. A row becomes eligible when you drop every root marked in it.
     </div>
   </div>
 
@@ -112,9 +110,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
 
   {!compact && (
     <p class="loom-caveat">
-      Illustrative fixture modeled on Loom's exact chunk-set math. Removing a chunk blob from the store
-      does not immediately free filesystem blocks if an independent checkout still shares those extents
-      through copy-on-write cloning.
+      A cloned checkout can keep disk blocks in use even after Loom deletes a chunk.
     </p>
   )}
 </section>
@@ -128,26 +124,26 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       { id: "main", label: "compiler-main", kind: "loom.lock", filesMiB: 5000 },
       { id: "next", label: "compiler-next", kind: "loom.lock", filesMiB: 4800 },
       { id: "tests", label: "editor-tests", kind: "loom.lock", filesMiB: 1800 },
-      { id: "pin", label: "pin:release-2026", kind: "Tier 1 pin", filesMiB: 2200 },
+      { id: "pin", label: "pin:release-2026", kind: "Tier 1 pin", filesMiB: 2300 },
       { id: "cache", label: "Tier 3 cache", kind: "evictable", filesMiB: 1300 },
     ];
 
     // Disjoint chunk sets. Every chunk in the store lives in exactly one group,
-    // ordered by strongest retention precedence (project -> pin -> cache).
+    // colored by project use, then pin-only and cache-only use.
     const GROUPS = [
       {
-        id: "shared-all-3",
+        id: "shared-base",
         desc: "Shared LLVM/runtime base",
         tier: "project",
         holders: ["main", "next", "tests", "pin"],
-        mib: 1400,
+        mib: 1434,
       },
       {
         id: "shared-compilers",
         desc: "SDK 3.2 toolchain binaries",
         tier: "project",
         holders: ["main", "next"],
-        mib: 2400,
+        mib: 2458,
       },
       {
         id: "only-main",
@@ -161,14 +157,14 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
         desc: "compiler-next fixtures",
         tier: "project",
         holders: ["next"],
-        mib: 700,
+        mib: 730,
       },
       {
         id: "only-tests",
         desc: "editor-tests corpus",
         tier: "project",
         holders: ["tests"],
-        mib: 200,
+        mib: 217,
       },
       {
         id: "only-pin",
@@ -182,7 +178,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
         desc: "Unreferenced downloads & unnamed syncs",
         tier: "cache",
         holders: ["cache"],
-        mib: 1000,
+        mib: 1024,
       },
     ];
 
@@ -192,7 +188,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
 
     function fmtMiB(mib) {
       if (mib === 0) return "0 B";
-      if (mib >= 1000) return `${(mib / 1000).toFixed(1)} GiB`;
+      if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GiB`;
       return `${mib} MiB`;
     }
 
@@ -266,8 +262,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
           <td class="num">${fmtMiB(rootExclusiveMiB(r.id))}</td>
         `;
         tr.addEventListener("click", (ev) => {
-          if (ev.target && ev.target.tagName === "INPUT") return;
-          toggleRoot(r.id);
+          if (!ev.target.closest("label")) toggleRoot(r.id);
         });
         tr.querySelector("input").addEventListener("change", () => toggleRoot(r.id));
         rootsBody.appendChild(tr);
@@ -283,30 +278,18 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       metricElig.textContent = fmtMiB(eligibleMiB);
       metricProt.textContent = fmtMiB(remainingProtectedMiB);
 
-      if (selected.size === 0) {
-        barHintEl.textContent = "No roots selected — showing full store partition";
-        proseEl.innerHTML =
-          "Select one or more projects or pins above to preview what happens if they stop protecting their artifacts. Notice how <strong>compiler-main</strong> alone only frees <strong>300 MiB</strong>, while selecting <strong>compiler-main + compiler-next</strong> together unlocks their shared <strong>2.4 GiB</strong> SDK.";
+      const heldBack = GROUPS.filter(g => isGroupReferencedBySelected(g) && !isGroupEligible(g));
+      const heldBackMiB = heldBack.reduce((sum, g) => sum + g.mib, 0);
+      barHintEl.textContent = `${fmtMiB(eligibleMiB)} eligible`;
+      barEl.setAttribute("aria-label", `${fmtMiB(eligibleMiB)} eligible out of ${fmtMiB(TOTAL_MIB)}`);
+      if (!selected.size) {
+        proseEl.textContent = "Check a root to preview dropping it. Nothing is deleted.";
+      } else if (selected.size === 1 && selected.has("main")) {
+        proseEl.textContent = "Only main’s 300 MiB of fixtures would go. Drop compiler-next too and the 2.4 GiB SDK loses its last reference.";
+      } else if (heldBackMiB) {
+        proseEl.textContent = `Other roots still use ${fmtMiB(heldBackMiB)} of the selected data. See Overlap for the breakdown.`;
       } else {
-        const names = ROOTS.filter((r) => selected.has(r.id)).map((r) => `<strong>${r.label}</strong>`);
-        const heldBack = GROUPS.filter((g) => isGroupReferencedBySelected(g) && !isGroupEligible(g));
-        const heldBackMiB = heldBack.reduce((s, g) => s + g.mib, 0);
-        const otherHolders = Array.from(
-          new Set(
-            heldBack.flatMap((g) => g.holders.filter((h) => !selected.has(h))),
-          ),
-        ).map((id) => ROOTS.find((r) => r.id === id)?.label || id);
-
-        barHintEl.textContent = `${fmtMiB(eligibleMiB)} newly eligible across ${selected.size} selected root(s)`;
-
-        if (heldBackMiB > 0) {
-          proseEl.innerHTML =
-            `Dropping protection on ${names.join(" + ")} makes <strong>${fmtMiB(eligibleMiB)}</strong> newly eligible for cleanup. ` +
-            `Another <strong>${fmtMiB(heldBackMiB)}</strong> referenced by this selection stays protected because ${otherHolders.join(", ")} still depend on those chunks.`;
-        } else {
-          proseEl.innerHTML =
-            `Dropping protection on ${names.join(" + ")} makes all <strong>${fmtMiB(eligibleMiB)}</strong> of their referenced chunks newly eligible for cleanup (no other roots depend on them).`;
-        }
+        proseEl.textContent = "No remaining root uses the selected chunks.";
       }
 
       // 4. Disjoint overlap matrix
@@ -327,7 +310,7 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
 
       // 5. Plain-text terminal parity view
       const lines = [
-        "$ loom status --all",
+        "Example store · chunk overlap",
         "",
         "                         main   next   tests   pin   cache     Chunks",
       ];
@@ -345,9 +328,9 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       if (selected.size > 0) {
         const selList = ROOTS.filter((r) => selected.has(r.id)).map((r) => r.label).join(" + ");
         lines.push(`What-if preview (${selList}):`);
-        lines.push(`  Newly eligible for cleanup    ${fmtMiB(eligibleMiB)}`);
+        lines.push(`  Eligible    ${fmtMiB(eligibleMiB)}`);
         lines.push(`  Still protected               ${fmtMiB(remainingProtectedMiB)}`);
-        lines.push("  Removed by this preview       0 B");
+        lines.push("  Deleted       0 B");
       }
       termOut.textContent = lines.join("\n");
     }
@@ -356,13 +339,14 @@ const studyId = `loom-study-${Math.random().toString(36).slice(2, 8)}`;
       if (selected.has(id)) selected.delete(id);
       else selected.add(id);
       render();
+      rootsBody.querySelector(`[data-root-id="${id}"]`).focus({preventScroll: true});
     }
 
     rootEl.querySelectorAll("[data-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeView = btn.dataset.view;
         rootEl.querySelectorAll("[data-view]").forEach((b) => {
-          b.setAttribute("aria-selected", String(b.dataset.view === activeView));
+          b.setAttribute("aria-pressed", String(b.dataset.view === activeView));
         });
         rootEl.querySelectorAll("[data-panel]").forEach((p) => {
           p.classList.toggle("loom-hidden", p.dataset.panel !== activeView);
