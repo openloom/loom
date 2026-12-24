@@ -981,7 +981,8 @@ pub fn rebuild_catalog(paths: &StorePaths, _lock: &ExclusiveLock) -> Result<Rebu
     let _ = fs::remove_file(&tmp_wal);
     let _ = fs::remove_file(&tmp_shm);
     {
-        let f = File::open(&tmp_db_path)?;
+        // On Windows, `FlushFileBuffers` (`sync_all`) requires `GENERIC_WRITE`.
+        let f = OpenOptions::new().read(true).write(true).open(&tmp_db_path)?;
         sync_file_barrier(&f)?;
     }
 
