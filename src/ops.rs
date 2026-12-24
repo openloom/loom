@@ -5,17 +5,23 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
+use crate::acquire::AcquisitionLimits;
 use crate::blob::{BlobStore, CloneOutcome, LooseBlobStore};
 use crate::catalog::{Catalog, SnapshotRow, StorePaths, unix_now};
 use crate::chunker::chunk_and_store_file;
 use crate::error::{LoomError, Result};
-use crate::fs_meta::{probe_volume_sensitivity, sync_dir_barrier};
-use crate::journal::{list_journal_files, read_journal_file};
+use crate::fs_meta::probe_volume_sensitivity;
+use crate::journal::list_journal_files;
 use crate::meta::{
     MetaObject, MetaPin, PinState, SnapshotMetaExport, read_meta_file, remove_meta_file,
     write_meta_atomic,
+};
+use crate::recipe::LoomManifest;
+use crate::retention::{
+    GcOptions, fetch_one_locked_under_excl, find_complete_cached_snapshot, gc_three_tier,
+    load_and_verify_lockfile, opportunistic_auto_gc_locked, parse_recipe_digest_bytes,
 };
 use crate::sync::run_startup_recovery_if_needed;
 use crate::wire::{
@@ -42,8 +48,11 @@ pub struct IngestReport {
 
 #[derive(Debug, Clone, Default)]
 pub struct CheckoutOptions {
+    pub manifest_path: Option<PathBuf>,
     pub offline: bool,
+    pub frozen: bool,
     pub verify: bool,
+    pub limits: AcquisitionLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +203,9 @@ pub fn ingest_directory(
         &built.snapshot_maps,
         pin.as_ref(),
     )?;
+
+    // Opportunistic bounded auto-GC reusing our already-held `ExclusiveLock`.
+    opportunistic_auto_gc_locked(paths, &mut cat, &blob_store, Some(snapshot_id.clone()))?;
 
     Ok(IngestReport {
         snapshot_id,
@@ -492,14 +504,9 @@ pub fn checkout(
         shared_lock = paths.acquire_shared()?;
     }
 
+    let (shared_lock, cat, blob_store, snapshot_id, root_digest) =
+        resolve_checkout_ref_with_autofetch(paths, shared_lock, &parsed, &opts)?;
     let _keep_shared_lock = shared_lock;
-    let cat = match Catalog::open_writable(&paths.catalog_path) {
-        Ok(c) => c,
-        Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
-    };
-    let blob_store = LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
-
-    let (snapshot_id, root_digest) = resolve_local_ref(&cat, &parsed)?;
 
     // Subtree resolution: walks ONLY along `parsed.subpath`, never decoding untouched siblings!
     let resolved_entry = resolve_subpath(&cat, root_digest, &parsed.subpath)?;
@@ -610,6 +617,221 @@ enum ResolvedSubpath {
         #[allow(dead_code)]
         target: String,
     },
+}
+
+fn open_catalog_for_read(paths: &StorePaths) -> Result<Catalog> {
+    match Catalog::open_writable(&paths.catalog_path) {
+        Ok(c) => Ok(c),
+        Err(_) => Catalog::open_readonly(&paths.catalog_path),
+    }
+}
+
+/// Resolve `<ref>` across Tier 1 pins, snapshot/tree digests, and project `loom.lock` artifacts
+/// with fail-closed pin-vs-lock disambiguation and safe `LOCK_SH -> release -> LOCK_EX -> fetch ->
+/// release -> LOCK_SH -> re-verify` auto-fetching on cache miss (RFC 0002 §4 & RFC 0004 §7).
+fn resolve_checkout_ref_with_autofetch(
+    paths: &StorePaths,
+    mut shared_lock: crate::catalog::SharedLock,
+    parsed: &ParsedRef,
+    opts: &CheckoutOptions,
+) -> Result<(
+    crate::catalog::SharedLock,
+    Catalog,
+    LooseBlobStore,
+    Option<SnapshotId>,
+    TreeDigest,
+)> {
+    let cat = open_catalog_for_read(paths)?;
+    let blob_store = LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
+
+    // Determine whether we should resolve via `loom.toml` + `loom.lock`.
+    let lock_resolution_name: Option<String> = match &parsed.target {
+        RefTarget::Lock(name) => Some(name.clone()),
+        RefTarget::Unprefixed(name) if opts.manifest_path.is_some() => Some(name.clone()),
+        _ => None,
+    };
+
+    if let Some(artifact_name) = lock_resolution_name {
+        let manifest_path = LoomManifest::resolve_manifest_path(opts.manifest_path.as_deref())?;
+        let manifest = LoomManifest::load(&manifest_path, opts.limits.allow_http_for_tests)?;
+        let lockfile = load_and_verify_lockfile(&manifest, Some(&artifact_name), opts.frozen)?;
+        let recipe = manifest
+            .artifacts
+            .get(&artifact_name)
+            .ok_or_else(|| LoomError::NotFound(format!("lock:{artifact_name}")))?;
+        let locked = lockfile
+            .find(&artifact_name)
+            .ok_or_else(|| LoomError::LockfileDrift {
+                path: manifest.lock_path.clone(),
+                reason: format!("artifact `{artifact_name}` missing from `loom.lock`"),
+            })?;
+        let td = TreeDigest::parse_canonical(&locked.output.tree_digest)?;
+        let rd_bytes = parse_recipe_digest_bytes(&locked.recipe_digest)?;
+
+        if let Some(snap) = find_complete_cached_snapshot(&cat, &blob_store, td)? {
+            cat.upsert_lockfile_root_durable(
+                &manifest.lock_path,
+                &artifact_name,
+                &snap.snapshot_id,
+                td,
+                &rd_bytes,
+            )?;
+            return Ok((shared_lock, cat, blob_store, Some(snap.snapshot_id), td));
+        }
+
+        if opts.offline {
+            return Err(LoomError::OfflineMiss {
+                name: artifact_name,
+            });
+        }
+
+        // Safe lock transition: release LOCK_SH -> acquire LOCK_EX -> fetch -> release -> LOCK_SH!
+        drop(cat);
+        drop(shared_lock);
+        let excl = paths.acquire_exclusive()?;
+        run_startup_recovery_if_needed(paths, &excl)?;
+        let mut cat_w = Catalog::open_writable(&paths.catalog_path)?;
+        let blob_w = LooseBlobStore::new(paths.chunks_dir.clone(), paths.tmp_dir.clone())?;
+        let fetched = fetch_one_locked_under_excl(
+            paths,
+            &mut cat_w,
+            &blob_w,
+            &manifest,
+            recipe,
+            locked,
+            &opts.limits,
+        )?;
+        opportunistic_auto_gc_locked(paths, &mut cat_w, &blob_w, Some(fetched.snapshot_id.clone()))?;
+        drop(cat_w);
+        drop(excl);
+
+        shared_lock = paths.acquire_shared()?;
+        let cat_r = open_catalog_for_read(paths)?;
+        // Re-verify resolved snapshot exists after re-acquiring LOCK_SH (RFC 0002 §4).
+        let snap = cat_r
+            .get_snapshot(&fetched.snapshot_id)?
+            .ok_or_else(|| LoomError::NotFound(fetched.snapshot_id.to_string()))?;
+        return Ok((
+            shared_lock,
+            cat_r,
+            blob_store,
+            Some(snap.snapshot_id),
+            snap.root_tree_digest,
+        ));
+    }
+
+    // Bare `<ref>` without `--manifest`: check BOTH local Tier 1 pin AND current project's `loom.toml`
+    // so pin-vs-`loom.lock` name collisions fail closed instead of silently shadowing (RFC 0004 §7)!
+    if let RefTarget::Unprefixed(name) = &parsed.target {
+        let cwd_manifest_path = std::env::current_dir().ok().map(|d| d.join("loom.toml"));
+        let pin_match = cat.get_active_pin_by_name(name)?;
+        let pin_snap = match pin_match {
+            Some(p) => Some(
+                cat.get_snapshot(&p.snapshot_id)?
+                    .ok_or_else(|| LoomError::NotFound(p.snapshot_id.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let project_manifest = match cwd_manifest_path {
+            Some(ref mp) if mp.exists() => {
+                let m = LoomManifest::load(mp, opts.limits.allow_http_for_tests)?;
+                if m.artifacts.contains_key(name) {
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(manifest) = project_manifest {
+            let lockfile = load_and_verify_lockfile(&manifest, Some(name), opts.frozen)?;
+            let recipe = &manifest.artifacts[name];
+            let locked = lockfile.find(name).ok_or_else(|| LoomError::LockfileDrift {
+                path: manifest.lock_path.clone(),
+                reason: format!("artifact `{name}` missing from `loom.lock`"),
+            })?;
+            let lock_td = TreeDigest::parse_canonical(&locked.output.tree_digest)?;
+            let rd_bytes = parse_recipe_digest_bytes(&locked.recipe_digest)?;
+
+            if let Some(ref ps) = pin_snap {
+                if ps.root_tree_digest != lock_td {
+                    return Err(LoomError::AmbiguousRef { name: name.clone() });
+                }
+                // Identical tree_digest: refresh lockfile_roots and use local snapshot.
+                cat.upsert_lockfile_root_durable(
+                    &manifest.lock_path,
+                    name,
+                    &ps.snapshot_id,
+                    lock_td,
+                    &rd_bytes,
+                )?;
+                return Ok((
+                    shared_lock,
+                    cat,
+                    blob_store,
+                    Some(ps.snapshot_id.clone()),
+                    ps.root_tree_digest,
+                ));
+            }
+
+            if let Some(snap) = find_complete_cached_snapshot(&cat, &blob_store, lock_td)? {
+                cat.upsert_lockfile_root_durable(
+                    &manifest.lock_path,
+                    name,
+                    &snap.snapshot_id,
+                    lock_td,
+                    &rd_bytes,
+                )?;
+                return Ok((shared_lock, cat, blob_store, Some(snap.snapshot_id), lock_td));
+            }
+
+            if opts.offline {
+                return Err(LoomError::OfflineMiss { name: name.clone() });
+            }
+
+            drop(cat);
+            drop(shared_lock);
+            let excl = paths.acquire_exclusive()?;
+            run_startup_recovery_if_needed(paths, &excl)?;
+            let mut cat_w = Catalog::open_writable(&paths.catalog_path)?;
+            let blob_w = LooseBlobStore::new(paths.chunks_dir.clone(), paths.tmp_dir.clone())?;
+            let fetched = fetch_one_locked_under_excl(
+                paths,
+                &mut cat_w,
+                &blob_w,
+                &manifest,
+                recipe,
+                locked,
+                &opts.limits,
+            )?;
+            opportunistic_auto_gc_locked(
+                paths,
+                &mut cat_w,
+                &blob_w,
+                Some(fetched.snapshot_id.clone()),
+            )?;
+            drop(cat_w);
+            drop(excl);
+
+            shared_lock = paths.acquire_shared()?;
+            let cat_r = open_catalog_for_read(paths)?;
+            let snap = cat_r
+                .get_snapshot(&fetched.snapshot_id)?
+                .ok_or_else(|| LoomError::NotFound(fetched.snapshot_id.to_string()))?;
+            return Ok((
+                shared_lock,
+                cat_r,
+                blob_store,
+                Some(snap.snapshot_id),
+                snap.root_tree_digest,
+            ));
+        }
+    }
+
+    let (snapshot_id, root_digest) = resolve_local_ref(&cat, parsed)?;
+    Ok((shared_lock, cat, blob_store, snapshot_id, root_digest))
 }
 
 fn resolve_local_ref(cat: &Catalog, parsed: &ParsedRef) -> Result<(Option<SnapshotId>, TreeDigest)> {
@@ -1127,23 +1349,48 @@ pub fn pin_artifact(
         });
     }
 
-    let (maybe_sid, tree_dig) = resolve_local_ref(&cat, &parsed)?;
+    let (maybe_sid, tree_dig) = match &parsed.target {
+        RefTarget::Lock(artifact_name) => {
+            let mp = LoomManifest::resolve_manifest_path(None)?;
+            let manifest = LoomManifest::load(&mp, false)?;
+            let lockfile = load_and_verify_lockfile(&manifest, Some(artifact_name), false)?;
+            let locked = lockfile
+                .find(artifact_name)
+                .ok_or_else(|| LoomError::NotFound(format!("lock:{artifact_name}")))?;
+            let td = TreeDigest::parse_canonical(&locked.output.tree_digest)?;
+            (None, td)
+        }
+        RefTarget::Unprefixed(artifact_name) => match resolve_local_ref(&cat, &parsed) {
+            Ok(res) => res,
+            Err(LoomError::NotFound(_)) => {
+                // Also allow pinning an already-fetched `loom.lock` artifact by name!
+                let mp = std::env::current_dir().ok().map(|d| d.join("loom.toml"));
+                if let Some(mp) = mp
+                    && mp.exists()
+                    && let Ok(manifest) = LoomManifest::load(&mp, false)
+                    && manifest.artifacts.contains_key(artifact_name)
+                {
+                    let lockfile = load_and_verify_lockfile(&manifest, Some(artifact_name), false)?;
+                    let locked = lockfile
+                        .find(artifact_name)
+                        .ok_or_else(|| LoomError::NotFound(artifact_name.clone()))?;
+                    let td = TreeDigest::parse_canonical(&locked.output.tree_digest)?;
+                    (None, td)
+                } else {
+                    return Err(LoomError::NotFound(artifact_name.clone()));
+                }
+            }
+            Err(e) => return Err(e),
+        },
+        _ => resolve_local_ref(&cat, &parsed)?,
+    };
+    let blob_store_ro =
+        LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
     let snapshot_id = match maybe_sid {
         Some(sid) => sid,
-        None => {
-            // Find any snapshot referencing `tree_dig`.
-            let sid_str: Option<String> = cat
-                .conn()
-                .query_row(
-                    "SELECT snapshot_id FROM snapshots WHERE root_tree_digest = ?1 ORDER BY created_at DESC LIMIT 1",
-                    params![tree_dig.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| LoomError::Catalog(e.to_string()))?;
-            let s = sid_str.ok_or_else(|| LoomError::NotFound(tree_dig.to_canonical()))?;
-            SnapshotId::parse(&s)?
-        }
+        None => find_complete_cached_snapshot(&cat, &blob_store_ro, tree_dig)?
+            .ok_or_else(|| LoomError::NotFound(tree_dig.to_canonical()))?
+            .snapshot_id,
     };
 
     let now = unix_now();
@@ -1391,311 +1638,18 @@ pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
     Ok(report)
 }
 
-/// Local MAP garbage collection (RFC 0002 + RFC 0004 §6 invariants):
-/// - Protects Tier 1 pins (`active` & `reserved`), active `journal/*.loom-journal` roots,
-///   and Tier 2 `lockfile_roots`.
-/// - Fails closed on any `snapshots/*.meta` whose `snapshot_id` is absent from `catalog.sqlite`.
-/// - Cleans verified stale `.meta` leftovers whose `snapshot_id` exists in SQLite with 0 pins
-///   and no live journal.
-/// - Sweeps unreachable `snapshots`, `objects`, `tree_edges`, `map_chunks`, `chunk_map_index`
-///   FIRST in SQLite, then deletes unreachable blobs from `BlobStore`.
+/// Convenience GC entrypoint that prunes all unpinned Tier 3 snapshots (delegating to RFC 0004's
+/// unified three-tier GC engine with `prune_cache: true`).
 pub fn gc_store(paths: &StorePaths, dry_run: bool) -> Result<GcReport> {
-    if dry_run {
-        let _lock = paths.acquire_shared()?;
-        let mut cat = match Catalog::open_writable(&paths.catalog_path) {
-            Ok(c) => c,
-            Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
-        };
-        let blob_store =
-            LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
-        return run_gc_inner(paths, &mut cat, &blob_store, true);
-    }
-
-    let lock = paths.acquire_exclusive()?;
-    run_startup_recovery_if_needed(paths, &lock)?;
-    let mut cat = Catalog::open_writable(&paths.catalog_path)?;
-    let blob_store = LooseBlobStore::new(paths.chunks_dir.clone(), paths.tmp_dir.clone())?;
-    run_gc_inner(paths, &mut cat, &blob_store, false)
-}
-
-fn run_gc_inner(
-    paths: &StorePaths,
-    cat: &mut Catalog,
-    blob_store: &LooseBlobStore,
-    dry_run: bool,
-) -> Result<GcReport> {
-    let mut report = GcReport {
-        dry_run,
-        ..Default::default()
-    };
-
-    // 1. Collect active journal snapshot_ids.
-    let mut journal_snap_ids: HashSet<String> = HashSet::new();
-    for jp in list_journal_files(&paths.journal_dir)? {
-        let j = read_journal_file(&jp)?;
-        journal_snap_ids.insert(j.snapshot_id);
-    }
-
-    // 2. Collect pinned snapshot_ids (both `active` and `reserved`) and Tier 2 `lockfile_roots`.
-    let mut live_snapshots: HashSet<String> = journal_snap_ids.clone();
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT DISTINCT snapshot_id FROM pins")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            live_snapshots.insert(r.map_err(|e| LoomError::Catalog(e.to_string()))?);
-        }
-    }
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT DISTINCT snapshot_id FROM lockfile_roots")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            live_snapshots.insert(r.map_err(|e| LoomError::Catalog(e.to_string()))?);
-        }
-    }
-
-    // 3. Reconcile `snapshots/*.meta` files on disk (RFC 0002 / RFC 0004 §6).
-    let mut stale_meta_paths: Vec<PathBuf> = Vec::new();
-    if paths.snapshots_dir.exists() {
-        for entry in fs::read_dir(&paths.snapshots_dir)? {
-            let entry = entry?;
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("meta") {
-                continue;
-            }
-            let export = read_meta_file(&p)?;
-            let sid = &export.snapshot_id;
-            if cat.get_snapshot(sid)?.is_none() {
-                // Missing from SQLite -> fail closed!
-                return Err(LoomError::UnindexedMeta { path: p });
-            }
-            let has_pins = !cat.list_pins_for_snapshot(sid)?.is_empty();
-            let has_journal = journal_snap_ids.contains(sid.as_str());
-            if !has_pins && !has_journal {
-                stale_meta_paths.push(p);
-            }
-        }
-    }
-    report.stale_meta_removed = stale_meta_paths.len();
-
-    // 4. Identify unreachable snapshots and compute reachable object & chunk sets.
-    let mut all_snapshots: Vec<(String, TreeDigest)> = Vec::new();
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT snapshot_id, root_tree_digest FROM snapshots")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| {
-                let s: String = r.get(0)?;
-                let b: Vec<u8> = r.get(1)?;
-                Ok((s, TreeDigest(b.try_into().expect("32"))))
-            })
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            all_snapshots.push(r.map_err(|e| LoomError::Catalog(e.to_string()))?);
-        }
-    }
-
-    let mut dead_snapshots: Vec<String> = Vec::new();
-    let mut reachable_trees: HashSet<[u8; 32]> = HashSet::new();
-    let mut tree_stack: Vec<[u8; 32]> = Vec::new();
-
-    for (sid, root_td) in &all_snapshots {
-        if live_snapshots.contains(sid) {
-            if reachable_trees.insert(*root_td.as_bytes()) {
-                tree_stack.push(*root_td.as_bytes());
-            }
-        } else {
-            dead_snapshots.push(sid.clone());
-        }
-    }
-    report.snapshots_removed = dead_snapshots.len();
-
-    while let Some(td) = tree_stack.pop() {
-        let mut stmt = cat
-            .conn()
-            .prepare_cached(
-                "SELECT child_digest FROM tree_edges WHERE parent_kind = 1 AND parent_digest = ?1",
-            )
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map(params![td.as_slice()], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            let child: [u8; 32] = r
-                .map_err(|e| LoomError::Catalog(e.to_string()))?
-                .try_into()
-                .expect("32");
-            if reachable_trees.insert(child) {
-                tree_stack.push(child);
-            }
-        }
-    }
-
-    let mut reachable_maps: HashSet<[u8; 32]> = HashSet::new();
-    for sid in &live_snapshots {
-        let mut stmt = cat
-            .conn()
-            .prepare_cached("SELECT map_digest FROM snapshot_maps WHERE snapshot_id = ?1")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map(params![sid], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            let md: [u8; 32] = r
-                .map_err(|e| LoomError::Catalog(e.to_string()))?
-                .try_into()
-                .expect("32");
-            reachable_maps.insert(md);
-        }
-    }
-
-    let mut reachable_chunks: HashSet<ChunkDigest> = HashSet::new();
-    for md in &reachable_maps {
-        let mut stmt = cat
-            .conn()
-            .prepare_cached(
-                "SELECT chunk_digest FROM map_chunks WHERE map_kind = 2 AND map_digest = ?1",
-            )
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map(params![md.as_slice()], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            let cd: [u8; 32] = r
-                .map_err(|e| LoomError::Catalog(e.to_string()))?
-                .try_into()
-                .expect("32");
-            reachable_chunks.insert(ChunkDigest(cd));
-        }
-    }
-
-    // Identify dead objects.
-    let mut dead_objects: Vec<(u8, [u8; 32])> = Vec::new();
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT kind, digest FROM objects")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?)))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            let (kind, dv) = r.map_err(|e| LoomError::Catalog(e.to_string()))?;
-            let dig: [u8; 32] = dv.try_into().expect("32");
-            let keep = match kind {
-                KIND_TREE => reachable_trees.contains(&dig),
-                KIND_CHUNK_MAP => reachable_maps.contains(&dig),
-                _ => false,
-            };
-            if !keep {
-                dead_objects.push((kind, dig));
-            }
-        }
-    }
-    report.objects_removed = dead_objects.len();
-
-    // Identify dead chunks on disk.
-    let all_chunks = blob_store.list_all()?;
-    let dead_chunks: Vec<ChunkDigest> = all_chunks
-        .into_iter()
-        .filter(|cd| !reachable_chunks.contains(cd))
-        .collect();
-    report.chunks_removed = dead_chunks.len();
-
-    for cd in &dead_chunks {
-        let hex = cd.to_hex();
-        let p = paths.chunks_dir.join(&hex[..2]).join(&hex);
-        if let Ok(m) = fs::metadata(&p) {
-            report.bytes_freed += m.len();
-        }
-    }
-
-    if dry_run {
-        return Ok(report);
-    }
-
-    // 5. Remove verified stale `.meta` leftovers BEFORE deleting SQLite snapshots so a crash
-    //    between DB deletion and `.meta` unlink can never leave an unindexed `.meta` that would
-    //    brick `loom gc` or resurrect an unpinned tag on `loom catalog rebuild`!
-    for p in &stale_meta_paths {
-        let _ = fs::remove_file(p);
-    }
-    if !stale_meta_paths.is_empty() {
-        sync_dir_barrier(&paths.snapshots_dir)?;
-    }
-
-    // 6. Commit SQLite reference deletions BEFORE deleting blobs (delete-references-before-blobs!).
-    {
-        let tx = cat
-            .conn_mut()
-            .transaction()
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for sid in &dead_snapshots {
-            tx.execute(
-                "DELETE FROM snapshots WHERE snapshot_id = ?1",
-                params![sid],
-            )
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        }
-        // Delete child/edge indexes and chunk_map_index explicitly before objects.
-        for (kind, dig) in &dead_objects {
-            if *kind == KIND_TREE {
-                tx.execute(
-                    "DELETE FROM tree_edges WHERE parent_digest = ?1 OR child_digest = ?1",
-                    params![dig.as_slice()],
-                )
-                .map_err(|e| LoomError::Catalog(e.to_string()))?;
-            } else if *kind == KIND_CHUNK_MAP {
-                tx.execute(
-                    "DELETE FROM map_chunks WHERE map_digest = ?1",
-                    params![dig.as_slice()],
-                )
-                .map_err(|e| LoomError::Catalog(e.to_string()))?;
-                tx.execute(
-                    "DELETE FROM chunk_map_index WHERE map_digest = ?1",
-                    params![dig.as_slice()],
-                )
-                .map_err(|e| LoomError::Catalog(e.to_string()))?;
-            }
-            tx.execute(
-                "DELETE FROM objects WHERE kind = ?1 AND digest = ?2",
-                params![kind, dig.as_slice()],
-            )
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        }
-        tx.commit()
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-    }
-
-    // 7. Delete unreachable chunks and stale `tmp/` entries.
-    for cd in &dead_chunks {
-        let _ = blob_store.delete(*cd)?;
-    }
-    if paths.tmp_dir.exists() {
-        for entry in fs::read_dir(&paths.tmp_dir)? {
-            let entry = entry?;
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
-                let _ = fs::remove_file(&p);
-            }
-            report.tmp_files_removed += 1;
-        }
-    }
-
-    Ok(report)
+    let ext = gc_three_tier(
+        paths,
+        GcOptions {
+            dry_run,
+            prune_cache: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(ext.base)
 }
 
 fn parent_or_dot(path: &Path) -> &Path {

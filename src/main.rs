@@ -6,10 +6,16 @@ use miette::Result;
 
 use loom::catalog::{StorePaths, rebuild_catalog};
 use loom::ops::{
-    CheckoutOptions, checkout, gc_store, ingest_directory, pin_artifact, unpin_artifact,
-    verify_store,
+    CheckoutOptions, checkout, ingest_directory, pin_artifact, unpin_artifact, verify_store,
 };
-use loom::sync::{RecoveryAction, SyncOptions, ack_manual_recovery, recover_command, sync_directory};
+use loom::recipe::{format_bytes, parse_byte_size};
+use loom::retention::{
+    FetchOptions, GcOptions, LockOptions, fetch_manifest, gc_three_tier, lock_manifest,
+    store_status,
+};
+use loom::sync::{
+    RecoveryAction, SyncOptions, ack_manual_recovery, recover_command, sync_directory,
+};
 
 fn cli_styles() -> Styles {
     Styles::styled()
@@ -37,6 +43,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Resolve `loom.toml`, validate declared `platforms`, and write `loom.lock`
+    Lock {
+        /// Path to `loom.toml` (defaults to `./loom.toml`)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Resolve or update only this single artifact (preserving others in `loom.lock`)
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Re-fetch upstream sources even when `recipe_digest` is unchanged
+        #[arg(long)]
+        update: bool,
+    },
+    /// Pre-populate `~/.loom/store` from `loom.lock` without writing a working tree
+    Fetch {
+        /// Path to `loom.toml` (defaults to `./loom.toml`)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Fetch only this single artifact
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Fail closed if `loom.lock` is missing or drifted from `loom.toml`
+        #[arg(long)]
+        frozen: bool,
+    },
     /// Ingest a local directory into the chunk store
     Ingest {
         /// Source directory to ingest
@@ -47,13 +77,19 @@ enum Command {
     },
     /// Materialize an artifact (or subtree `<ref>[:<subpath>]`) as ordinary independent files
     Checkout {
-        /// Artifact reference (`<pin>`, `<snapshot_id>`, `blake3:<hex>`, `pin:<name>`, optionally `:<subpath>`)
+        /// Artifact reference (`<name>`, `pin:<name>`, `lock:<name>`, `snap_<ULID>`, `blake3:<hex>`, optionally `:<subpath>`)
         reference: String,
         /// Destination path (must not exist or must be an empty directory)
         target: PathBuf,
-        /// Forbid network access
+        /// Scope bare references to this `loom.toml` / `loom.lock`
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Forbid network access on cache miss
         #[arg(long)]
         offline: bool,
+        /// Fail closed if `loom.lock` is missing or drifted from `loom.toml`
+        #[arg(long)]
+        frozen: bool,
         /// Hash cloned single-chunk files to verify content in userspace
         #[arg(long)]
         verify: bool,
@@ -69,9 +105,9 @@ enum Command {
         #[arg(long)]
         allow_lossy_metadata: bool,
     },
-    /// Pin an existing snapshot or tree in Tier 1 (never auto-evicted)
+    /// Pin an existing snapshot, tree, or cached lockfile artifact in Tier 1 (never auto-evicted)
     Pin {
-        /// Reference to pin (`snap_...`, pin name, or tree digest)
+        /// Reference to pin (`snap_...`, pin name, `lock:<name>`, or tree digest)
         reference: String,
         /// Optional unique human-readable pin name
         #[arg(long)]
@@ -82,13 +118,22 @@ enum Command {
         /// Pin name or `snap_<ULID>`
         target: String,
     },
+    /// Inspect Tier 1 pins, Tier 2 live `loom.lock` workspaces, and Tier 3 cache disk costs
+    #[command(alias = "cache")]
+    Status,
     /// Verify catalog objects, chunk blobs, and `.meta` exports against BLAKE3 digests
     Verify,
-    /// Collect unreachable snapshots, objects, and chunk blobs
+    /// Collect stale lockfile roots, over-budget Tier 3 caches, unreachable objects, and chunks
     Gc {
         /// Preview what would be removed without modifying the store
         #[arg(long)]
         dry_run: bool,
+        /// Override evictable Tier 3 cache budget (e.g. `20GiB`, `500MiB`, `0`)
+        #[arg(long)]
+        cache_budget: Option<String>,
+        /// Evict all Tier 3 snapshots down to 0 bytes (preserving Tier 1 pins & Tier 2 live lockfiles)
+        #[arg(long)]
+        prune_cache: bool,
     },
     /// Inspect or resume interrupted `loom sync` journals
     Recover {
@@ -117,6 +162,63 @@ fn main() -> Result<()> {
     let paths = StorePaths::resolve(cli.store)?;
 
     match cli.command {
+        Command::Lock {
+            manifest,
+            artifact,
+            update,
+        } => {
+            let r = lock_manifest(
+                &paths,
+                LockOptions {
+                    manifest_path: manifest,
+                    artifact,
+                    update,
+                    ..Default::default()
+                },
+            )?;
+            println!("Wrote {} ({} ms):", r.lock_path.display(), r.elapsed_ms);
+            for a in &r.artifacts {
+                if a.preserved_from_existing_lock {
+                    println!("  [kept]   {} -> {}", a.name, a.tree_digest);
+                } else {
+                    println!(
+                        "  [locked] {} -> {} ({} logical | {} new, {} reused)",
+                        a.name,
+                        a.tree_digest,
+                        format_bytes(a.logical_bytes),
+                        format_bytes(a.new_chunk_bytes),
+                        format_bytes(a.reused_chunk_bytes),
+                    );
+                }
+            }
+        }
+        Command::Fetch {
+            manifest,
+            artifact,
+            frozen,
+        } => {
+            let r = fetch_manifest(
+                &paths,
+                FetchOptions {
+                    manifest_path: manifest,
+                    artifact,
+                    frozen,
+                    ..Default::default()
+                },
+            )?;
+            println!("Fetched from {} ({} ms):", r.lock_path.display(), r.elapsed_ms);
+            for a in &r.artifacts {
+                let tag = if a.cache_hit { "hit " } else { "miss" };
+                println!(
+                    "  [{tag}] {} -> {} ({}, {} new, {} reused)",
+                    a.name,
+                    a.tree_digest,
+                    a.snapshot_id,
+                    format_bytes(a.new_chunk_bytes),
+                    format_bytes(a.reused_chunk_bytes),
+                );
+            }
+        }
         Command::Ingest { source, name } => {
             let r = ingest_directory(&paths, &source, name.as_deref())?;
             println!("Snapshot: {}", r.snapshot_id);
@@ -143,24 +245,32 @@ fn main() -> Result<()> {
         Command::Checkout {
             reference,
             target,
+            manifest,
             offline,
+            frozen,
             verify,
         } => {
             let r = checkout(
                 &paths,
                 &reference,
                 &target,
-                CheckoutOptions { offline, verify },
+                CheckoutOptions {
+                    manifest_path: manifest,
+                    offline,
+                    frozen,
+                    verify,
+                    ..Default::default()
+                },
             )?;
             println!("Checked out: {} -> {}", r.root_tree_digest, target.display());
             println!(
-                "Materialized: {} cloned ({} B), {} copied ({} B), {} assembled ({} B), {} empty, {} symlinks in {} ms",
+                "Materialized: {} cloned ({}), {} copied ({}), {} assembled ({}), {} empty, {} symlinks in {} ms",
                 r.cloned_files,
-                r.cloned_bytes,
+                format_bytes(r.cloned_bytes),
                 r.copied_files,
-                r.copied_bytes,
+                format_bytes(r.copied_bytes),
                 r.assembled_files,
-                r.assembled_bytes,
+                format_bytes(r.assembled_bytes),
                 r.empty_files,
                 r.symlinks,
                 r.elapsed_ms
@@ -216,6 +326,68 @@ fn main() -> Result<()> {
             let count = unpin_artifact(&paths, &target)?;
             println!("Removed {count} Tier 1 pin(s) for `{target}`.");
         }
+        Command::Status => {
+            let s = store_status(&paths)?;
+            println!("Loom Store: {}", s.store_root.display());
+            println!(
+                "Physical chunks: {} ({}) | Tier 1: {} | Tier 2: {} | Tier 3 evictable: {} / {} budget",
+                s.total_chunk_count,
+                format_bytes(s.total_physical_chunk_bytes),
+                format_bytes(s.tier1_protected_bytes),
+                format_bytes(s.tier2_protected_bytes),
+                format_bytes(s.tier3_evictable_bytes),
+                format_bytes(s.cache_budget_bytes),
+            );
+            println!("\nTier 1 — Explicit Pins (never auto-evicted):");
+            if s.tier1_pins.is_empty() {
+                println!("  (none)");
+            } else {
+                for p in &s.tier1_pins {
+                    let label = p.name.as_deref().unwrap_or("<unnamed>");
+                    println!(
+                        "  {label:<24} {} [{}]  logical: {:>10}  unique/reclaimable: {:>10}",
+                        p.snapshot_id,
+                        p.state,
+                        format_bytes(p.logical_bytes),
+                        format_bytes(p.unique_reclaimable_bytes),
+                    );
+                }
+            }
+            println!("\nTier 2 — Live Project Workspaces (loom.lock roots):");
+            if s.tier2_workspaces.is_empty() {
+                println!("  (none)");
+            } else {
+                for w in &s.tier2_workspaces {
+                    let status = if w.live { "live " } else { "stale" };
+                    println!(
+                        "  [{status}] {} ({} artifact(s))  logical: {:>10}  unique/reclaimable: {:>10}",
+                        w.lockfile_path.display(),
+                        w.artifact_count,
+                        format_bytes(w.logical_bytes),
+                        format_bytes(w.unique_reclaimable_bytes),
+                    );
+                }
+            }
+            println!("\nTier 3 — Budget-Evictable Cache:");
+            if s.tier3_cache.is_empty() {
+                println!("  (none)");
+            } else {
+                for c in &s.tier3_cache {
+                    let band = if c.origin == "remote_recipe" {
+                        "Band A"
+                    } else {
+                        "Band B"
+                    };
+                    println!(
+                        "  [{band}] {} ({})  logical: {:>10}  unique/reclaimable: {:>10}",
+                        c.snapshot_id,
+                        c.origin,
+                        format_bytes(c.logical_bytes),
+                        format_bytes(c.unique_reclaimable_bytes),
+                    );
+                }
+            }
+        }
         Command::Verify => {
             let r = verify_store(&paths)?;
             println!(
@@ -223,16 +395,45 @@ fn main() -> Result<()> {
                 r.objects_checked, r.chunks_checked, r.meta_files_checked
             );
         }
-        Command::Gc { dry_run } => {
-            let r = gc_store(&paths, dry_run)?;
+        Command::Gc {
+            dry_run,
+            cache_budget,
+            prune_cache,
+        } => {
+            let budget_override = match cache_budget {
+                Some(ref s) => Some(parse_byte_size(s)?),
+                None => None,
+            };
+            let r = gc_three_tier(
+                &paths,
+                GcOptions {
+                    dry_run,
+                    cache_budget_override: budget_override,
+                    prune_cache,
+                    ..Default::default()
+                },
+            )?;
             let verb = if dry_run { "Would remove" } else { "Removed" };
             println!(
-                "{verb}: {} snapshots, {} objects, {} chunks ({} B), {} stale .meta files.",
-                r.snapshots_removed,
-                r.objects_removed,
-                r.chunks_removed,
-                r.bytes_freed,
-                r.stale_meta_removed
+                "Protected: {} Tier 1 root(s), {} live lockfile(s) ({} stale lockfile row(s) pruned)",
+                r.tier1_roots, r.tier2_live_lockfiles, r.stale_lockfile_rows_pruned
+            );
+            println!(
+                "Tier 3 cache: {} -> {} (budget {}); evicted {} Band A, {} Band B; retained {}",
+                format_bytes(r.evictable_bytes_before),
+                format_bytes(r.evictable_bytes_after),
+                format_bytes(r.budget_bytes),
+                r.tier3_band_a_evicted,
+                r.tier3_band_b_evicted,
+                r.tier3_retained,
+            );
+            println!(
+                "{verb}: {} snapshots, {} objects, {} chunks ({}), {} stale .meta files.",
+                r.base.snapshots_removed,
+                r.base.objects_removed,
+                r.base.chunks_removed,
+                format_bytes(r.base.bytes_freed),
+                r.base.stale_meta_removed,
             );
         }
         Command::Recover {

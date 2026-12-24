@@ -367,6 +367,14 @@ pub fn sync_directory(
     }
     remove_journal(&paths.journal_dir, &op_uuid)?;
 
+    // Opportunistic bounded auto-GC runs ONLY after post-swap journal deletion, reusing held LOCK_EX.
+    crate::retention::opportunistic_auto_gc_locked(
+        paths,
+        &mut cat,
+        &blob_store,
+        Some(snapshot_id.clone()),
+    )?;
+
     Ok(SyncReport {
         op_uuid,
         snapshot_id,

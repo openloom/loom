@@ -1,3 +1,4 @@
+pub mod acquire;
 pub mod blob;
 pub mod catalog;
 pub mod chunker;
@@ -6,5 +7,7 @@ pub mod fs_meta;
 pub mod journal;
 pub mod meta;
 pub mod ops;
+pub mod recipe;
+pub mod retention;
 pub mod sync;
 pub mod wire;

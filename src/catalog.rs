@@ -518,6 +518,137 @@ impl Catalog {
         })
     }
 
+    /// Durable Tier 2 `lockfile_roots` upsert (RFC 0004 §5): written ONLY on insert or when the
+    /// mapped `(snapshot_id, tree_digest, recipe_digest)` changes. Uses normal busy timeout on
+    /// writable stores (never silently dropped on `SQLITE_BUSY`); skipped cleanly on read-only stores.
+    pub fn upsert_lockfile_root_durable(
+        &self,
+        lockfile_path: &Path,
+        artifact_name: &str,
+        snapshot_id: &SnapshotId,
+        tree_digest: TreeDigest,
+        recipe_digest_bytes: &[u8; 32],
+    ) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let path_str = lockfile_path.to_string_lossy();
+        let existing: Option<(String, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT snapshot_id, tree_digest, recipe_digest FROM lockfile_roots
+                 WHERE lockfile_path = ?1 AND artifact_name = ?2",
+                params![path_str.as_ref(), artifact_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+
+        if let Some((ex_sid, ex_td, ex_rd)) = existing
+            && ex_sid == snapshot_id.as_str()
+            && ex_td.as_slice() == tree_digest.as_bytes()
+            && ex_rd.as_slice() == recipe_digest_bytes
+        {
+            return Ok(());
+        }
+
+        let now = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO lockfile_roots
+                 (lockfile_path, artifact_name, snapshot_id, tree_kind, tree_digest, recipe_digest, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(lockfile_path, artifact_name) DO UPDATE SET
+                   snapshot_id = excluded.snapshot_id,
+                   tree_digest = excluded.tree_digest,
+                   recipe_digest = excluded.recipe_digest,
+                   last_seen_at = excluded.last_seen_at",
+                params![
+                    path_str.as_ref(),
+                    artifact_name,
+                    snapshot_id.as_str(),
+                    KIND_TREE,
+                    tree_digest.as_bytes().as_slice(),
+                    recipe_digest_bytes.as_slice(),
+                    now
+                ],
+            )
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Prune any `lockfile_roots` rows for `lockfile_path` whose `artifact_name` is no longer in
+    /// `keep_names` (RFC 0004 §5: replacing stale rows for that `lockfile_path`).
+    pub fn prune_stale_lockfile_rows(
+        &self,
+        lockfile_path: &Path,
+        keep_names: &HashSet<String>,
+    ) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let path_str = lockfile_path.to_string_lossy();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT artifact_name FROM lockfile_roots WHERE lockfile_path = ?1")
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        let existing: Vec<String> = stmt
+            .query_map(params![path_str.as_ref()], |r| r.get(0))
+            .map_err(|e| LoomError::Catalog(e.to_string()))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        drop(stmt);
+        for name in existing {
+            if !keep_names.contains(&name) {
+                self.conn
+                    .execute(
+                        "DELETE FROM lockfile_roots WHERE lockfile_path = ?1 AND artifact_name = ?2",
+                        params![path_str.as_ref(), name],
+                    )
+                    .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Find an existing snapshot whose `root_tree_digest == tree_digest` (preferring `remote_recipe`
+    /// snapshots, then newest).
+    pub fn find_snapshot_for_tree(&self, tree_digest: TreeDigest) -> Result<Option<SnapshotRow>> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_id, root_tree_digest, origin, created_at, logical_bytes, recipe_digest, source_summary
+                 FROM snapshots
+                 WHERE root_tree_digest = ?1
+                 ORDER BY CASE origin WHEN 'remote_recipe' THEN 0 ELSE 1 END, created_at DESC
+                 LIMIT 1",
+                params![tree_digest.as_bytes().as_slice()],
+                row_to_snapshot,
+            )
+            .optional()
+            .map_err(|e| LoomError::Catalog(e.to_string()))
+    }
+
+    /// Initialize or update `usage.acquisition_cost` on snapshot creation (called under `LOCK_EX`).
+    pub fn upsert_usage_cost(&self, snapshot_id: &SnapshotId, acquisition_cost: f64) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let now = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO usage (snapshot_id, last_used_at, use_count, decayed_freq, acquisition_cost)
+                 VALUES (?1, ?2, 1, 1.0, ?3)
+                 ON CONFLICT(snapshot_id) DO UPDATE SET
+                   last_used_at = excluded.last_used_at,
+                   use_count = usage.use_count + 1,
+                   decayed_freq = usage.decayed_freq + 1.0,
+                   acquisition_cost = MAX(usage.acquisition_cost, excluded.acquisition_cost)",
+                params![snapshot_id.as_str(), now, acquisition_cost.max(1.0)],
+            )
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(())
+    }
+
     /// Best-effort advisory usage bump (`50 ms` busy timeout, silently ignored on `SQLITE_BUSY` or read-only).
     pub fn record_advisory_usage(&self, snapshot_id: &SnapshotId) {
         if self.readonly {

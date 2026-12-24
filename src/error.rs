@@ -121,6 +121,48 @@ pub enum LoomError {
     #[diagnostic(code(loom::test::injected_crash))]
     InjectedCrash(&'static str),
 
+    #[error("recipe manifest error in `{path}`: {reason}")]
+    #[diagnostic(code(loom::recipe::invalid))]
+    RecipeInvalid {
+        path: PathBuf,
+        reason: String,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("lockfile `{path}` is out of date or missing ({reason})")]
+    #[diagnostic(
+        code(loom::lockfile::drift),
+        help("Run `loom lock` to update `loom.lock` from `loom.toml`.")
+    )]
+    LockfileDrift { path: PathBuf, reason: String },
+
+    #[error("artifact `{artifact}` is incompatible with declared platform(s): {reason}")]
+    #[diagnostic(
+        code(loom::recipe::platform_incompatible),
+        help("Either restrict `platforms` in `loom.toml` (for example, `platforms = [\"linux\"]`) or fix the colliding/reserved entries upstream.")
+    )]
+    PlatformIncompatible { artifact: String, reason: String },
+
+    #[error("archive trust-boundary violation: {reason}")]
+    #[diagnostic(code(loom::archive::trust_boundary))]
+    ArchiveViolation {
+        reason: String,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("network acquisition error for `{url}`: {reason}")]
+    #[diagnostic(code(loom::acquire::network))]
+    Network { url: String, reason: String },
+
+    #[error("artifact `{name}` is not cached locally and `--offline` was specified")]
+    #[diagnostic(
+        code(loom::checkout::offline_miss),
+        help("Run `loom fetch` while online, or pin the artifact permanently with `loom pin {name}`.")
+    )]
+    OfflineMiss { name: String },
+
     #[error("I/O error: {0}")]
     #[diagnostic(code(loom::io))]
     Io(#[from] std::io::Error),

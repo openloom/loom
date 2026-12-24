@@ -688,7 +688,8 @@ fn review_regressions_edge_cases_and_safety_guards() {
             &tmp.path().join("verify-fail"),
             CheckoutOptions {
                 offline: true,
-                verify: true
+                verify: true,
+                ..Default::default()
             }
         ),
         Err(LoomError::DigestMismatch { .. })
