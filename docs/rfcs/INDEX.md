@@ -4,7 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 0 | 0 | 4 | 0 | 0 |
+| 7 | 0 | 0 | 4 | 0 | 0 |
 
 ## Available (Stage 3)
 
@@ -12,3 +12,13 @@
 - [0002: Local Chunk Store, Catalog, and Safe Materialization](0002-local-store-and-materialization.md)
 - [0003: In-Place Directory Sync and Crash Recovery](0003-sync-and-crash-recovery.md)
 - [0004: Declarative Recipes, Archive Adapters, and Retention GC](0004-declarative-recipes-and-retention.md)
+
+## Ideas (Stage 0)
+
+- [Browsing and Comparing Artifact Trees](ideas/browsing-and-comparing-artifact-trees.md)
+- [Filesystem Readiness and Store Compatibility](ideas/filesystem-readiness-and-store-compatibility.md)
+- [Interactive Local Store Explorer](ideas/interactive-local-store-explorer.md)
+- [Preparing Independent Project Workspaces](ideas/preparing-independent-project-workspaces.md)
+- [Public Guides and Executable Specimens](ideas/public-guides-and-executable-specimens.md)
+- [Read-Only Artifact and Store Inspection](ideas/read-only-inspection-and-reports.md)
+- [Workspace Disk Accounting and Interactive Cleanup Previews](ideas/workspace-disk-accounting-and-cleanup-previews.md)
