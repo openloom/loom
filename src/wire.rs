@@ -130,7 +130,8 @@ pub fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
         )));
     }
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (i, pair) in pairs.iter().enumerate() {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out[i] = (hi << 4) | lo;

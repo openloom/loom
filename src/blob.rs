@@ -538,6 +538,12 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&cloned_path, fs::Permissions::from_mode(0o644)).unwrap();
             }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&cloned_path).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&cloned_path, perms).unwrap();
+            }
             fs::write(&cloned_path, b"MUTATED WORKSPACE COPY").unwrap();
 
             let mut read_back = Vec::new();
@@ -558,6 +564,12 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&blob_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&blob_path, perms).unwrap();
         }
         fs::write(&blob_path, b"corrupted bytes!!!!!!!!!!!!!!!!!!!!!").unwrap();
         let mut corrupt_reader = store.open_read(dig).unwrap();

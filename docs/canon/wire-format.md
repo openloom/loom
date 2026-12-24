@@ -34,7 +34,7 @@ new `profile_id` never alters any `TreeDigest` or `loom.lock` output commitment.
   `b3:`, `pin:`, or `lock:` consume the prefix and token up to the *next* `:`
   (if any); unprefixed inputs split on the *first* `:`. `ref:/subpath` and
   `ref:subpath` normalize identically; empty subpaths (`ref:`), `.`, `..`, `\`,
-  NUL, and empty segments (`//`) fail closed.
+  NUL, and empty segments (`//`) are rejected.
 
 ## Canonical Binary Grammar (`LOOM` v1)
 
@@ -76,9 +76,9 @@ flags, overflowed sums, objects exceeding `64 MiB`, and any trailing bytes.
 - **In-tree symlink containment:** Both ingest and checkout resolve intermediate
   symlink components inside the projected `Tree` (hop cap `40`, active-chain
   cycle detection permitting valid non-cyclic re-entry such as
-  `dir_link/../dir_link/file`) and fail closed on cycles or any step escaping
-  above root depth `0`. Bare single-symlink checkout (`<ref>:path/to/symlink`)
-  fails closed.
+  `dir_link/../dir_link/file`) and refuse cycles or any step escaping above
+  root depth `0`. Bare single-symlink checkout (`<ref>:path/to/symlink`) is
+  refused because a symlink needs its enclosing directory root to resolve.
 - **Three-stage portability model:**
   1. *Storage validity (Tier A):* Any valid UTF-8 POSIX `Tree` is storable on
      any OS.
@@ -86,5 +86,5 @@ flags, overflowed sums, objects exceeding `64 MiB`, and any trailing bytes.
      checks Windows-invalid names, case collisions, and Unicode NFC/NFD
      collisions (including combined case+NFC collisions) during authoring.
   3. *Target-volume projection (`loom checkout`):* Probes the actual destination
-     staging directory for case- and normalization-insensitivity and fails
-     closed before writing.
+     staging directory for case- and normalization-insensitivity and refuses
+     colliding entries before writing files.

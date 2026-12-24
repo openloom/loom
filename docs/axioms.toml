@@ -4,7 +4,7 @@ version = 1
 title = "Loom Product Constitution"
 intro = "Durable architectural principles governing Loom's artifact identity, local storage, materialization safety, and retention boundaries."
 core_budget = 7
-render_markdown = false
+generate_markdown = false
 
 [[axiom]]
 id = "logical-identity-over-physical-layout"
@@ -39,4 +39,4 @@ id = "portability-and-reality-first"
 scope = "project"
 status = "active"
 statement = "The baseline works daemonless and rootless across Linux, macOS, and Windows by materializing real files rather than requiring FUSE, kernel extensions, or privileged daemons."
-rationale = "Real files guarantee 100% compatibility with compilers, IDEs, and build tools everywhere while preserving the same logical wire format for future remote registries and optional userspace VFS."
+rationale = "Ordinary files work directly with compilers, IDEs, and build tools across platforms without requiring FUSE or kernel drivers, while preserving the same logical wire format for future remote registries and optional userspace VFS."

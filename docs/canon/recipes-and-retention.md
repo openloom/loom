@@ -45,10 +45,10 @@ implemented in `src/recipe.rs`, `src/acquire.rs`, and `src/retention.rs`).*
   - `tar` specifics: Root `.`/`./` treated as virtual root; multi-segment
     `strip_prefix` allows ancestor directories; `EntryType::XGlobalHeader` /
     `XHeader` safely skipped while counted against `max_entries = 500_000`;
-    PAX `GNU.sparse.*` keys rejected fail-closed; `entry.size()` honors PAX
+    PAX `GNU.sparse.*` keys are rejected; `entry.size()` honors PAX
     sizes; backward `EntryType::Link` hardlinks resolve after `strip_prefix`
     and before `subpath` into independent `File` entries sharing chunks (with
-    logical bomb accounting; forward/self/non-file hardlinks fail closed).
+    logical bomb accounting; forward, self, and non-file hardlinks are rejected).
   - `zip` specifics: Local ZIPs verify stat stability before/after decoding;
     HTTPS ZIPs spool into `LOOM_TMPDIR` or `~/.loom/store/v1/tmp/` (auto-unlinked
     on drop); `archive.validate_header_consistency()` verifies Central

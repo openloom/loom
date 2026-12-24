@@ -12,14 +12,16 @@ verified, crash-recoverable round trip of a local quiescent directory through
 cloning and chunk deduplication are an observed outcome, never promised
 unconditionally across filesystems.
 
-## Fail-Closed Preconditions & Three-Class Metadata Boundary
+## Preconditions and Three-Class Metadata Boundary
 
-Before modifying `<dir>`, `loom sync` rejects:
-- Non-directories, symlinks, filesystem roots, mount points, non-local
-  filesystems (NFS/SMB/remote), directories overlapping `~/.loom/store`, nested
-  mounts, and any directory containing Loom's own CWD (`loom sync .`).
-- Structural impossibilities (never overridable by `--allow-lossy-metadata`):
-  hardlinked regular files (`nlink > 1`), special files (FIFOs/sockets/devices),
+Before modifying `<dir>`, `loom sync` refuses to proceed when the target is:
+- A non-directory, symlink, filesystem root, mount point, non-local filesystem
+  (NFS/SMB/remote), directory overlapping `~/.loom/store`, directory containing
+  a nested mount, or any directory containing Loom's own current working
+  directory (`loom sync .`).
+- A tree with structural conflicts that `--allow-lossy-metadata` cannot
+  override: hardlinked regular files (`nlink > 1`, where replacing one pathname
+  would sever its link to the others), special files (FIFOs/sockets/devices),
   `setuid`/`setgid`/`sticky`, non-writable/non-searchable directories
   (`mode & 0o700 != 0o700`), unreadable files, macOS immutable/append BSD flags
   (`UF_IMMUTABLE`/`SF_IMMUTABLE`/`UF_APPEND`/`SF_APPEND`), and Linux
@@ -29,15 +31,16 @@ Non-canonical host metadata follows the tentative three-class boundary:
 - **Class 1 (ignored automatically):** `mtime`, `uid`/`gid`, inode identity,
   macOS `com.apple.provenance` & `com.apple.macl`, and ambient default Linux
   `security.selinux`.
-- **Class 2 (fail closed unless `--allow-lossy-metadata`):**
+- **Class 2 (refused unless `--allow-lossy-metadata`):**
   `com.apple.quarantine`, `security.capability`, `security.*`, POSIX/NFSv4/macOS
   extended ACLs, and owner-restricted Unix file/directory modes (e.g., `0o600`,
-  `0o700`) that widen under the active `umask`.
-- **Class 3 (fail closed unless `--allow-lossy-metadata`):** `user.*` xattrs,
-  `com.apple.FinderInfo`, `com.apple.ResourceFork`, and unrecognized xattrs.
+  `0o700`) that would widen under the active `umask`.
+- **Class 3 (refused unless `--allow-lossy-metadata`):** `user.*` xattrs,
+  `com.apple.FinderInfo`, `com.apple.ResourceFork`, Windows alternate data
+  streams, and unrecognized xattrs.
 
-Every dropped Class 2/3 item under `--allow-lossy-metadata` is logged to
-`stderr` before staging.
+Every dropped Class 2/3 item under `--allow-lossy-metadata` is emitted as a
+structured warning (logged to `stderr` by the CLI) before staging begins.
 
 ## Quiescence, Commit-Before-Touch, & Swap Protocol
 

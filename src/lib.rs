@@ -2,6 +2,7 @@ pub mod acquire;
 pub mod blob;
 pub mod catalog;
 pub mod chunker;
+pub mod diag;
 pub mod error;
 pub mod fs_meta;
 pub mod journal;

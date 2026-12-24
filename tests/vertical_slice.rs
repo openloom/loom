@@ -161,6 +161,12 @@ fn e1_e2_ingest_checkout_subtree_cow_isolation_and_corruption_detection() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&chunk_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&chunk_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&chunk_path, perms).unwrap();
+    }
     let mut bytes = fs::read(&chunk_path).unwrap();
     bytes[0] ^= 0xff;
     fs::write(&chunk_path, bytes).unwrap();
@@ -742,6 +748,12 @@ fn review_regressions_edge_cases_and_safety_guards() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&rpath, fs::Permissions::from_mode(0o644)).unwrap();
     }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&rpath).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&rpath, perms).unwrap();
+    }
     fs::write(&rpath, b"# CORRUPTED README!!!!\n").unwrap();
     assert!(verify_store(&paths).is_err());
     assert!(matches!(
@@ -935,4 +947,188 @@ fn review_regressions_edge_cases_and_safety_guards() {
         }
     }
     assert!(!ing.snapshot_id.as_str().is_empty());
+}
+
+#[test]
+fn per_0004_non_creating_reads_preview_safety_and_warnings() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let absent_store = tmp.path().join("never-created-store");
+
+    let bin = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("loom");
+        cmd.arg("--store").arg(&absent_store);
+        cmd
+    };
+
+    // 1. Inspection and preview commands MUST NOT create a missing store directory or files.
+    let status_out = bin().arg("status").output().unwrap();
+    assert!(status_out.status.success());
+    assert!(
+        !absent_store.exists(),
+        "`loom status` must not create an absent store"
+    );
+
+    let gc_dry_out = bin().args(["gc", "--dry-run"]).output().unwrap();
+    assert!(gc_dry_out.status.success());
+    let gc_stdout = String::from_utf8_lossy(&gc_dry_out.stdout);
+    assert!(gc_stdout.contains("would be pruned"));
+    assert!(gc_stdout.contains("would evict"));
+    assert!(gc_stdout.contains("Would remove"));
+    assert!(
+        !absent_store.exists(),
+        "`loom gc --dry-run` must not create an absent store"
+    );
+
+    let rec_dry_out = bin().args(["recover", "--dry-run"]).output().unwrap();
+    assert!(rec_dry_out.status.success());
+    assert!(
+        !absent_store.exists(),
+        "`loom recover --dry-run` must not create an absent store"
+    );
+
+    let verify_out = bin().arg("verify").output().unwrap();
+    assert!(!verify_out.status.success());
+    assert!(
+        !absent_store.exists(),
+        "`loom verify` must not create an absent store"
+    );
+
+    // 2. `recover --dry-run --ack-manual <uuid>` must be rejected without touching State 4 journal,
+    //    and `recover --dry-run` must report ALL journals in future tense even when an earlier
+    //    journal is State 4 (Ambiguous).
+    let store = tmp.path().join("rec-store");
+    let paths = StorePaths::from_root(store.clone());
+
+    let ws_amb = tmp.path().join("ws-amb");
+    create_sample_workspace(&ws_amb, 401);
+    let _ = sync_directory(
+        &paths,
+        &ws_amb,
+        SyncOptions {
+            name: Some("amb-pin".into()),
+            force_two_rename: true,
+            crash_at: Some(CrashPoint::AfterOrigToBackup),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    // Create an unrelated directory at target so this journal enters State 4 (Ambiguous).
+    fs::create_dir(&ws_amb).unwrap();
+    let amb_j = read_journal_file(&list_journal_files(&paths.journal_dir).unwrap()[0]).unwrap();
+
+    // Add a second journal in State 2 (Backup intact, original missing) by crafting a second sync
+    // after moving the first journal aside briefly, then putting both back.
+    let amb_j_path = paths
+        .journal_dir
+        .join(format!("{}.loom-journal", amb_j.op_uuid));
+    let amb_j_saved = tmp.path().join("saved-amb.loom-journal");
+    fs::rename(&amb_j_path, &amb_j_saved).unwrap();
+
+    let ws_s2 = tmp.path().join("ws-s2");
+    create_sample_workspace(&ws_s2, 402);
+    let _ = sync_directory(
+        &paths,
+        &ws_s2,
+        SyncOptions {
+            force_two_rename: true,
+            crash_at: Some(CrashPoint::AfterOrigToBackup),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let s2_j = read_journal_file(&list_journal_files(&paths.journal_dir).unwrap()[0]).unwrap();
+    fs::rename(&amb_j_saved, &amb_j_path).unwrap();
+
+    let rec_bin = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("loom");
+        cmd.arg("--store").arg(&store);
+        cmd
+    };
+
+    // Passing both `--dry-run` and `--ack-manual` must fail at CLI parsing and preserve journal!
+    let conflict = rec_bin()
+        .args(["recover", "--dry-run", "--ack-manual", &amb_j.op_uuid])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        amb_j_path.exists(),
+        "`recover --dry-run --ack-manual` must never delete the journal"
+    );
+
+    // `recover --dry-run` must list BOTH journals in future tense and exit non-zero for State 4.
+    let preview = rec_bin().args(["recover", "--dry-run"]).output().unwrap();
+    assert!(!preview.status.success());
+    let preview_out = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        preview_out.contains(&amb_j.op_uuid) && preview_out.contains("would keep all directories untouched"),
+        "missing State 4 future-tense line in: {preview_out}"
+    );
+    assert!(
+        preview_out.contains(&s2_j.op_uuid) && preview_out.contains("would restore backup"),
+        "missing State 2 future-tense line (hidden by early return?) in: {preview_out}"
+    );
+
+    // 3. Corrupt journal + corrupt lockfile are surfaced truthfully in `store_status` AND emit
+    //    typed `LoomWarning` events to a scoped warning sink.
+    let corrupt_j = paths
+        .journal_dir
+        .join("01960000-0000-7000-8000-000000000bad.loom-journal");
+    fs::write(&corrupt_j, b"not-a-valid-journal").unwrap();
+
+    let proj = tmp.path().join("proj-corrupt-lock");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("a.bin"), b"hello").unwrap();
+    fs::write(
+        proj.join("loom.toml"),
+        "schema = 1\n[artifacts.a]\nsource = { path = \"a.bin\" }\ntransforms = [{ op = \"raw\", filename = \"a.bin\" }]\n",
+    )
+    .unwrap();
+    // Temporarily move journals aside so `loom lock` can write the lockfile root cleanly.
+    let saved_dir = tmp.path().join("saved-journals");
+    fs::rename(&paths.journal_dir, &saved_dir).unwrap();
+    fs::create_dir(&paths.journal_dir).unwrap();
+    loom::retention::lock_manifest(
+        &paths,
+        loom::retention::LockOptions {
+            manifest_path: Some(proj.join("loom.toml")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::remove_dir(&paths.journal_dir).unwrap();
+    fs::rename(&saved_dir, &paths.journal_dir).unwrap();
+
+    // Corrupt `loom.lock` on disk!
+    fs::write(proj.join("loom.lock"), b"<<<not valid toml>>>").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+    let st = loom::diag::with_warning_sink(
+        Arc::new(move |w| captured_clone.lock().unwrap().push(w.clone())),
+        || loom::retention::store_status(&paths),
+    )
+    .unwrap();
+
+    assert!(st.store_initialized);
+    assert_eq!(st.unreadable_journals.len(), 1);
+    assert!(st.tier2_workspaces.iter().any(|w| matches!(
+        w.state,
+        loom::retention::WorkspaceLockState::Unreadable { .. }
+    )));
+    let warnings = captured.lock().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| matches!(w, loom::diag::LoomWarning::CorruptLockfile { .. })),
+        "expected typed CorruptLockfile warning, got {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| matches!(w, loom::diag::LoomWarning::UnreadableJournal { .. })),
+        "expected typed UnreadableJournal warning, got {warnings:?}"
+    );
 }

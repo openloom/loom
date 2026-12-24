@@ -96,18 +96,24 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
   walks no-follow, chunks in parallel with `rayon`, validates symlink chains,
   and runs opportunistic auto-GC under the held `LOCK_EX`.
 - **`loom checkout [--manifest] [--offline] [--frozen] [--verify] <ref>[:<subpath>] <target>`:**
-  Resolves pins, digests, snapshots, and `loom.lock` artifacts (failing closed
-  on bare pin-vs-lock ambiguity). Walks only `subpath` without decoding sibling
-  `Tree` objects. Stages into `<target>`'s parent, probes volume
-  case/Unicode-normalization sensitivity, clones single-chunk files via CoW
-  (or falls back to verified copy), stream-assembles multi-chunk files with
-  chunk + whole-file verification, never uses hardlinks or `.loom-receipt`, and
-  publishes atomically.
-- **`loom verify`:** Checks every `objects` digest/decoding, `tree_edges` and
-  `map_chunks` row counts, existence and BLAKE3 integrity of every referenced
-  and on-disk chunk, and every `snapshots/*.meta` export.
+  Resolves pins, digests, snapshots, and `loom.lock` artifacts (refusing
+  ambiguous bare names that match both a local pin and a different `loom.lock`
+  entry). Walks only `subpath` without decoding sibling `Tree` objects. Stages
+  into `<target>`'s parent, probes volume case/Unicode-normalization
+  sensitivity, clones single-chunk files via CoW (or falls back to verified
+  copy), stream-assembles multi-chunk files with chunk + whole-file
+  verification, never uses hardlinks or `.loom-receipt`, and publishes
+  atomically.
+- **`loom verify`:** Opens the store read-only without creating files and
+  checks every `objects` digest/decoding, `tree_edges` and `map_chunks` row
+  counts, existence and BLAKE3 integrity of every referenced and on-disk chunk,
+  and every `snapshots/*.meta` export.
 
 ## Platform Validation Notes
-Verified on macOS APFS NVMe. Windows 11 Dev Drive ReFS (`reflink-copy`,
-`FileIdInfo`, `FindFirstStreamW`, `MoveFileExW`) awaits empirical verification
-on a Windows runner before Stage 4 stabilization.
+Verified on macOS APFS NVMe and Linux x86_64 XFS (including `renameat2(RENAME_EXCHANGE)`,
+`FICLONE` CoW reflinks, `llistxattr` three-class rules, and `FS_IOC_GETFLAGS`).
+Windows 11 NTFS API primitives (`reflink-copy` fallback error codes `1`/`50`,
+128-bit `FileIdInfo`, `FindFirstStreamW`, `MoveFileExW`, `FILE_ATTRIBUTE_READONLY`
+cleanup, Developer Mode symlinks) have been probed directly, and CI runs the
+full test suite on Linux, macOS, and Windows; direct Windows 11 Dev Drive
+(ReFS) block-cloning verification remains tracked before Stage 4 stabilization.

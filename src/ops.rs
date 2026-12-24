@@ -498,9 +498,7 @@ pub fn checkout(
                     io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
                 ) =>
             {
-                eprintln!(
-                    "loom: warning: store is read-only; skipping startup recovery for pending sync journal(s)"
-                );
+                crate::diag::emit_warning(crate::diag::LoomWarning::ReadOnlyStoreSkippedRecovery);
             }
             Err(e) => return Err(e),
         }
@@ -849,7 +847,7 @@ fn resolve_local_ref(cat: &Catalog, parsed: &ParsedRef) -> Result<(Option<Snapsh
             Ok((Some(snap.snapshot_id), snap.root_tree_digest))
         }
         RefTarget::Lock(name) => Err(LoomError::NotFound(format!(
-            "lock:{name} (declarative loom.lock resolution lands in RFC 0004 / PER 0002)"
+            "lock:{name} (no `loom.toml` / `loom.lock` found for this reference)"
         ))),
         RefTarget::Snapshot(sid) => {
             let snap = cat
@@ -1513,10 +1511,18 @@ pub fn unpin_artifact(paths: &StorePaths, target: &str) -> Result<usize> {
 }
 
 pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
-    let _lock = paths.acquire_shared()?;
-    let cat = match Catalog::open_writable(&paths.catalog_path) {
-        Ok(c) => c,
-        Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
+    let _lock = paths.try_acquire_shared_existing()?;
+    let Some(cat) = Catalog::open_readonly_consistent(&paths.catalog_path)? else {
+        if paths.exists_on_disk() {
+            return Err(LoomError::Catalog(format!(
+                "store at `{}` is missing `catalog.sqlite`; run `loom catalog rebuild`",
+                paths.root.display()
+            )));
+        }
+        return Err(LoomError::NotFound(format!(
+            "no Loom store found at `{}`",
+            paths.root.display()
+        )));
     };
     let blob_store = LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
     let mut report = VerifyReport::default();

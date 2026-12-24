@@ -137,11 +137,141 @@ pub fn dir_identity_no_follow(path: &Path) -> io::Result<Option<DirIdentity>> {
             if !meta.file_type().is_dir() {
                 return Ok(None);
             }
-            Ok(Some(dir_identity_from_meta(&meta)))
+            #[cfg(windows)]
+            {
+                return Ok(Some(windows_file_id_no_follow(path)?));
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(Some(dir_identity_from_meta(&meta)))
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(windows)]
+fn windows_wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(windows)]
+fn windows_file_id_no_follow(path: &Path) -> io::Result<DirIdentity> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+
+    let wide = windows_wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let err = if ok == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let id_bytes = info.FileId.Identifier;
+    let ino_lo = u64::from_le_bytes(id_bytes[0..8].try_into().unwrap());
+    let ino_hi = u64::from_le_bytes(id_bytes[8..16].try_into().unwrap());
+    Ok(DirIdentity {
+        dev: info.VolumeSerialNumber,
+        ino_hi,
+        ino_lo,
+    })
+}
+
+#[cfg(windows)]
+fn windows_list_alternate_streams(path: &Path) -> io::Result<Vec<String>> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+        WIN32_FIND_STREAM_DATA,
+    };
+
+    let wide = windows_wide_path(path);
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error().map(|c| c as u32),
+            Some(ERROR_HANDLE_EOF | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+        ) {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+
+    let mut streams = Vec::new();
+    loop {
+        let len = data
+            .cStreamName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = String::from_utf16_lossy(&data.cStreamName[..len]);
+        // Default unnamed file data stream is `::$DATA`; everything else is an ADS.
+        if !name.is_empty() && !name.eq_ignore_ascii_case("::$DATA") {
+            streams.push(name);
+        }
+        let ok = unsafe {
+            FindNextStreamW(
+                handle,
+                (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                FindClose(handle);
+            }
+            if err.raw_os_error().map(|c| c as u32) == Some(ERROR_HANDLE_EOF) {
+                break;
+            }
+            return Err(err);
+        }
+    }
+    Ok(streams)
 }
 
 pub fn dir_identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
@@ -182,7 +312,23 @@ pub fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
             ctime_nsec: meta.ctime_nsec(),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        FileIdentity {
+            dev: 0,
+            ino_hi: 0,
+            ino_lo: 0,
+            mode: meta.file_attributes(),
+            nlink: 1,
+            size: meta.file_size(),
+            mtime_sec: meta.last_write_time() as i64,
+            mtime_nsec: 0,
+            ctime_sec: meta.creation_time() as i64,
+            ctime_nsec: 0,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         FileIdentity {
             dev: 0,
@@ -285,10 +431,28 @@ pub fn available_space_bytes(path: &Path) -> Result<u64> {
         if rc != 0 {
             return Err(LoomError::Io(io::Error::last_os_error()));
         }
-        let avail = u64::from(st.f_bavail).saturating_mul(st.f_frsize as u64);
+        let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
         Ok(avail)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide = windows_wide_path(path);
+        let mut free_bytes_available: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(LoomError::Io(io::Error::last_os_error()));
+        }
+        Ok(free_bytes_available)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Ok(u64::MAX)
@@ -522,6 +686,35 @@ pub fn check_host_metadata(
                 });
             }
         }
+    }
+
+    // 4. Check Windows alternate data streams (`FindFirstStreamW`, Class 3).
+    #[cfg(windows)]
+    if meta.file_type().is_file() || meta.file_type().is_dir() {
+        for stream_name in windows_list_alternate_streams(abs_path)? {
+            let detail = format!("Windows alternate data stream `{stream_name}`");
+            if allow_lossy {
+                dropped.push(DroppedMetadata {
+                    rel_path: rel_path.to_owned(),
+                    class: MetadataClass::AppOrDesktop,
+                    detail,
+                });
+            } else {
+                return Err(LoomError::SyncPrecondition {
+                    path: abs_path.to_path_buf(),
+                    reason: format!("Class 3 application/desktop metadata: {detail}"),
+                    help: Some(
+                        "Remove the alternate data stream or pass `--allow-lossy-metadata` to drop and log it."
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (abs_path, rel_path, meta, allow_lossy);
     }
 
     Ok(dropped)
@@ -781,7 +974,20 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
         fs::rename(from, to)?;
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let w_from = windows_wide_path(from);
+        let w_to = windows_wide_path(to);
+        // Omitting `MOVEFILE_REPLACE_EXISTING` makes `MoveFileExW` fail with
+        // `ERROR_ALREADY_EXISTS` if `to` already exists.
+        let ok = unsafe { MoveFileExW(w_from.as_ptr(), w_to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(LoomError::Io(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         if fs::symlink_metadata(to).is_ok() {
             return Err(LoomError::Io(io::Error::new(

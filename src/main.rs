@@ -1,21 +1,48 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anstyle::{AnsiColor, Style};
 use clap::{Parser, Subcommand, builder::Styles};
 use miette::Result;
 
 use loom::catalog::{StorePaths, rebuild_catalog};
+use loom::diag::install_default_warning_handler;
+use loom::journal::SwapStrategy;
 use loom::ops::{
     CheckoutOptions, checkout, ingest_directory, pin_artifact, unpin_artifact, verify_store,
 };
 use loom::recipe::{format_bytes, parse_byte_size};
 use loom::retention::{
-    FetchOptions, GcOptions, LockOptions, fetch_manifest, gc_three_tier, lock_manifest,
-    store_status,
+    FetchOptions, GcOptions, LockOptions, WorkspaceLockState, fetch_manifest, gc_three_tier,
+    lock_manifest, store_status,
 };
 use loom::sync::{
     RecoveryAction, SyncOptions, ack_manual_recovery, recover_command, sync_directory,
 };
+
+const ROOT_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Everyday:
+  checkout      Materialize an artifact (or subtree) as ordinary independent files
+  status        Inspect pins, project workspaces, and store disk usage (alias: cache)
+  fetch         Pre-populate the local store from `loom.lock` without checking out
+  lock          Resolve `loom.toml`, check declared `platforms`, and write `loom.lock`
+
+Local Snapshots & Sync:
+  ingest        Copy a local directory into the chunk store
+  sync          Replace a local directory with independent copies backed by the store
+  pin           Protect a snapshot, tree, or locked artifact from automatic eviction
+  unpin         Remove an explicit pin so unshared chunks can be collected
+
+Store Health & Maintenance:
+  verify        Verify catalog objects, chunk blobs, and `.meta` exports against BLAKE3
+  gc            Prune stale lockfile entries and collect over-budget cache chunks
+  recover       Inspect or finish interrupted `loom sync` operations
+  catalog       Catalog maintenance operations (`catalog rebuild`)
+
+{options}";
 
 fn cli_styles() -> Styles {
     Styles::styled()
@@ -25,12 +52,21 @@ fn cli_styles() -> Styles {
         .placeholder(Style::new().fg_color(Some(AnsiColor::Yellow.into())))
 }
 
+fn describe_swap_strategy(strategy: SwapStrategy) -> &'static str {
+    match strategy {
+        SwapStrategy::AtomicExchange => "atomic directory swap",
+        SwapStrategy::TwoRenamePosix => "two-step POSIX rename",
+        SwapStrategy::TwoRenameWindows => "two-step Windows rename",
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "loom",
     version,
     about = "Portable, daemonless, content-addressable artifact store",
-    styles = cli_styles()
+    styles = cli_styles(),
+    help_template = ROOT_HELP_TEMPLATE
 )]
 struct Cli {
     /// Override the Loom store directory (defaults to LOOM_STORE or ~/.loom/store/v1)
@@ -63,7 +99,7 @@ enum Command {
         /// Fetch only this single artifact
         #[arg(long)]
         artifact: Option<String>,
-        /// Fail closed if `loom.lock` is missing or drifted from `loom.toml`
+        /// Refuse to proceed if `loom.lock` is missing or differs from `loom.toml`
         #[arg(long)]
         frozen: bool,
     },
@@ -87,21 +123,21 @@ enum Command {
         /// Forbid network access on cache miss
         #[arg(long)]
         offline: bool,
-        /// Fail closed if `loom.lock` is missing or drifted from `loom.toml`
+        /// Refuse to proceed if `loom.lock` is missing or differs from `loom.toml`
         #[arg(long)]
         frozen: bool,
         /// Hash cloned single-chunk files to verify content in userspace
         #[arg(long)]
         verify: bool,
     },
-    /// In-place crash-recoverable round trip of a local directory through the chunk store
+    /// Replace a local directory in place with independent copies backed by the chunk store
     Sync {
         /// Local quiescent directory to sync
         dir: PathBuf,
         /// Pin the synced snapshot under a durable Tier 1 name
         #[arg(long)]
         name: Option<String>,
-        /// Allow dropping Class 2/3 non-canonical host metadata (logged to stderr)
+        /// Allow dropping non-portable host metadata (ACLs, xattrs, alternate streams, restricted modes); each drop is logged
         #[arg(long)]
         allow_lossy_metadata: bool,
     },
@@ -137,11 +173,11 @@ enum Command {
     },
     /// Inspect or resume interrupted `loom sync` journals
     Recover {
-        /// Report journal states without modifying files or catalog
-        #[arg(long)]
+        /// Preview journal states without modifying files, journals, or catalog
+        #[arg(long, conflicts_with = "ack_manual")]
         dry_run: bool,
-        /// Dismiss an ambiguous (State 4) journal after manual resolution
-        #[arg(long, value_name = "OP_UUID")]
+        /// Dismiss an ambiguous recovery journal after manual inspection
+        #[arg(long, value_name = "OP_UUID", conflicts_with = "dry_run")]
         ack_manual: Option<String>,
     },
     /// Catalog maintenance operations
@@ -158,6 +194,10 @@ enum CatalogCommand {
 }
 
 fn main() -> Result<()> {
+    install_default_warning_handler(Arc::new(|w| {
+        eprintln!("{w}");
+    }));
+
     let cli = Cli::parse();
     let paths = StorePaths::resolve(cli.store)?;
 
@@ -232,13 +272,13 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "Ingested: {} files, {} dirs, {} symlinks | {} logical B ({} new B, {} reused B) in {} ms",
+                "Ingested: {} files, {} dirs, {} symlinks | {} files ({} new, {} reused) in {} ms",
                 r.files,
                 r.directories,
                 r.symlinks,
-                r.logical_bytes,
-                r.new_chunk_bytes,
-                r.reused_chunk_bytes,
+                format_bytes(r.logical_bytes),
+                format_bytes(r.new_chunk_bytes),
+                format_bytes(r.reused_chunk_bytes),
                 r.elapsed_ms
             );
         }
@@ -301,17 +341,17 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "Synced ({:?}): {} logical B ({} new B, {} reused B) | {} cloned ({} B), {} copied ({} B), {} assembled ({} B) in {} ms",
-                r.swap_strategy,
-                r.logical_bytes,
-                r.new_chunk_bytes,
-                r.reused_chunk_bytes,
+                "Synced ({}): {} files ({} new, {} reused) | {} cloned ({}), {} copied ({}), {} assembled ({}) in {} ms",
+                describe_swap_strategy(r.swap_strategy),
+                format_bytes(r.logical_bytes),
+                format_bytes(r.new_chunk_bytes),
+                format_bytes(r.reused_chunk_bytes),
                 r.checkout.cloned_files,
-                r.checkout.cloned_bytes,
+                format_bytes(r.checkout.cloned_bytes),
                 r.checkout.copied_files,
-                r.checkout.copied_bytes,
+                format_bytes(r.checkout.copied_bytes),
                 r.checkout.assembled_files,
-                r.checkout.assembled_bytes,
+                format_bytes(r.checkout.assembled_bytes),
                 r.elapsed_ms
             );
         }
@@ -329,8 +369,15 @@ fn main() -> Result<()> {
         Command::Status => {
             let s = store_status(&paths)?;
             println!("Loom Store: {}", s.store_root.display());
+            if !s.store_initialized {
+                println!(
+                    "Store has not been initialized yet (no files were created). Cache budget: {}.",
+                    format_bytes(s.cache_budget_bytes)
+                );
+                return Ok(());
+            }
             println!(
-                "Physical chunks: {} ({}) | Tier 1: {} | Tier 2: {} | Tier 3 evictable: {} / {} budget",
+                "Stored chunk data: {} chunks ({}) | Pins: {} | Workspaces: {} | Cache: {} / {} budget",
                 s.total_chunk_count,
                 format_bytes(s.total_physical_chunk_bytes),
                 format_bytes(s.tier1_protected_bytes),
@@ -338,6 +385,12 @@ fn main() -> Result<()> {
                 format_bytes(s.tier3_evictable_bytes),
                 format_bytes(s.cache_budget_bytes),
             );
+            if !s.unreadable_journals.is_empty() {
+                println!("\nAttention — Unreadable Sync Journals (cleanup is blocked until resolved):");
+                for j in &s.unreadable_journals {
+                    println!("  {} ({})", j.path.display(), j.reason);
+                }
+            }
             println!("\nTier 1 — Explicit Pins (never auto-evicted):");
             if s.tier1_pins.is_empty() {
                 println!("  (none)");
@@ -345,7 +398,7 @@ fn main() -> Result<()> {
                 for p in &s.tier1_pins {
                     let label = p.name.as_deref().unwrap_or("<unnamed>");
                     println!(
-                        "  {label:<24} {} [{}]  logical: {:>10}  unique/reclaimable: {:>10}",
+                        "  {label:<24} {} [{}]  files: {:>10}  only here: {:>10}",
                         p.snapshot_id,
                         p.state,
                         format_bytes(p.logical_bytes),
@@ -353,19 +406,28 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            println!("\nTier 2 — Live Project Workspaces (loom.lock roots):");
+            println!("\nTier 2 — Project Workspaces (loom.lock roots):");
             if s.tier2_workspaces.is_empty() {
                 println!("  (none)");
             } else {
                 for w in &s.tier2_workspaces {
-                    let status = if w.live { "live " } else { "stale" };
+                    let (status, detail) = match &w.state {
+                        WorkspaceLockState::Live => ("live      ", None),
+                        WorkspaceLockState::Unreadable { reason } => {
+                            ("unreadable", Some(reason.as_str()))
+                        }
+                        WorkspaceLockState::Stale => ("stale     ", None),
+                    };
                     println!(
-                        "  [{status}] {} ({} artifact(s))  logical: {:>10}  unique/reclaimable: {:>10}",
+                        "  [{status}] {} ({} artifact(s))  files: {:>10}  only here: {:>10}",
                         w.lockfile_path.display(),
                         w.artifact_count,
                         format_bytes(w.logical_bytes),
                         format_bytes(w.unique_reclaimable_bytes),
                     );
+                    if let Some(reason) = detail {
+                        println!("               kept safely until Loom can read it ({reason})");
+                    }
                 }
             }
             println!("\nTier 3 — Budget-Evictable Cache:");
@@ -379,7 +441,7 @@ fn main() -> Result<()> {
                         "Band B"
                     };
                     println!(
-                        "  [{band}] {} ({})  logical: {:>10}  unique/reclaimable: {:>10}",
+                        "  [{band}] {} ({})  files: {:>10}  only here: {:>10}",
                         c.snapshot_id,
                         c.origin,
                         format_bytes(c.logical_bytes),
@@ -413,13 +475,20 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
             )?;
-            let verb = if dry_run { "Would remove" } else { "Removed" };
+            let prune_phrase = if dry_run {
+                format!("{} stale lockfile row(s) would be pruned", r.stale_lockfile_rows_pruned)
+            } else {
+                format!("{} stale lockfile row(s) pruned", r.stale_lockfile_rows_pruned)
+            };
+            let evict_verb = if dry_run { "would evict" } else { "evicted" };
+            let retain_verb = if dry_run { "would retain" } else { "retained" };
+            let remove_verb = if dry_run { "Would remove" } else { "Removed" };
             println!(
-                "Protected: {} Tier 1 root(s), {} live lockfile(s) ({} stale lockfile row(s) pruned)",
-                r.tier1_roots, r.tier2_live_lockfiles, r.stale_lockfile_rows_pruned
+                "Protected: {} Tier 1 root(s), {} live lockfile(s) ({prune_phrase})",
+                r.tier1_roots, r.tier2_live_lockfiles
             );
             println!(
-                "Tier 3 cache: {} -> {} (budget {}); evicted {} Band A, {} Band B; retained {}",
+                "Tier 3 cache: {} -> {} (budget {}); {evict_verb} {} Band A, {} Band B; {retain_verb} {}",
                 format_bytes(r.evictable_bytes_before),
                 format_bytes(r.evictable_bytes_after),
                 format_bytes(r.budget_bytes),
@@ -428,7 +497,7 @@ fn main() -> Result<()> {
                 r.tier3_retained,
             );
             println!(
-                "{verb}: {} snapshots, {} objects, {} chunks ({}), {} stale .meta files.",
+                "{remove_verb}: {} snapshots, {} objects, {} chunks ({}), {} stale .meta files.",
                 r.base.snapshots_removed,
                 r.base.objects_removed,
                 r.base.chunks_removed,
@@ -448,29 +517,92 @@ fn main() -> Result<()> {
                 if actions.is_empty() {
                     println!("No pending sync recovery journals.");
                 } else {
+                    let mut first_ambiguous: Option<loom::error::LoomError> = None;
                     for a in actions {
                         match a {
                             RecoveryAction::AbortedOriginalIntact { op_uuid, target } => {
-                                println!("[State 1] {op_uuid}: original intact at `{}` (cleaned stage)", target.display());
+                                if dry_run {
+                                    println!(
+                                        "[State 1] {op_uuid}: original intact at `{}` (would clean stage and journal)",
+                                        target.display()
+                                    );
+                                } else {
+                                    println!(
+                                        "[State 1] {op_uuid}: original intact at `{}` (cleaned stage)",
+                                        target.display()
+                                    );
+                                }
                             }
                             RecoveryAction::RestoredBackup { op_uuid, target } => {
-                                println!("[State 2] {op_uuid}: restored backup to `{}`", target.display());
+                                if dry_run {
+                                    println!(
+                                        "[State 2] {op_uuid}: would restore backup to `{}`",
+                                        target.display()
+                                    );
+                                } else {
+                                    println!(
+                                        "[State 2] {op_uuid}: restored backup to `{}`",
+                                        target.display()
+                                    );
+                                }
                             }
-                            RecoveryAction::FinalizedInstalledStage { op_uuid, target, snapshot_id } => {
-                                println!("[State 3a] {op_uuid}: finalized `{}` (snapshot {snapshot_id})", target.display());
+                            RecoveryAction::FinalizedInstalledStage {
+                                op_uuid,
+                                target,
+                                snapshot_id,
+                            } => {
+                                if dry_run {
+                                    println!(
+                                        "[State 3a] {op_uuid}: would finalize `{}` (snapshot {snapshot_id})",
+                                        target.display()
+                                    );
+                                } else {
+                                    println!(
+                                        "[State 3a] {op_uuid}: finalized `{}` (snapshot {snapshot_id})",
+                                        target.display()
+                                    );
+                                }
                             }
                             RecoveryAction::ResumedBackupCleanup { op_uuid, target } => {
-                                println!("[State 3b] {op_uuid}: completed backup cleanup for `{}`", target.display());
-                            }
-                            RecoveryAction::Ambiguous { op_uuid, summary, help } => {
-                                return Err(loom::error::LoomError::AmbiguousRecovery {
-                                    op_uuid,
-                                    summary,
-                                    help,
+                                if dry_run {
+                                    println!(
+                                        "[State 3b] {op_uuid}: would finish backup cleanup for `{}`",
+                                        target.display()
+                                    );
+                                } else {
+                                    println!(
+                                        "[State 3b] {op_uuid}: completed backup cleanup for `{}`",
+                                        target.display()
+                                    );
                                 }
-                                .into());
+                            }
+                            RecoveryAction::Ambiguous {
+                                op_uuid,
+                                summary,
+                                help,
+                            } => {
+                                if dry_run {
+                                    println!(
+                                        "[State 4] {op_uuid}: ambiguous — would keep all directories untouched ({summary})"
+                                    );
+                                } else {
+                                    println!(
+                                        "[State 4] {op_uuid}: ambiguous — kept all directories untouched ({summary})"
+                                    );
+                                }
+                                if first_ambiguous.is_none() {
+                                    first_ambiguous =
+                                        Some(loom::error::LoomError::AmbiguousRecovery {
+                                            op_uuid,
+                                            summary,
+                                            help,
+                                        });
+                                }
                             }
                         }
+                    }
+                    if let Some(err) = first_ambiguous {
+                        return Err(err.into());
                     }
                 }
             }

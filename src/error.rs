@@ -12,7 +12,10 @@ pub enum LoomError {
     InvalidIdentifier { value: String, reason: String },
 
     #[error("invalid reference `{input}`: {reason}")]
-    #[diagnostic(code(loom::reference::invalid))]
+    #[diagnostic(
+        code(loom::reference::invalid),
+        help("Use `<name>`, `pin:<name>`, `lock:<name>`, `snap_<ULID>`, or `blake3:<hex>` (optionally followed by `:<subpath>`).")
+    )]
     InvalidRef { input: String, reason: String },
 
     #[error("ambiguous reference `{name}` matches both a local pin and a project lockfile artifact")]
@@ -23,11 +26,17 @@ pub enum LoomError {
     AmbiguousRef { name: String },
 
     #[error("artifact not found: {0}")]
-    #[diagnostic(code(loom::store::not_found))]
+    #[diagnostic(
+        code(loom::store::not_found),
+        help("Run `loom status` to see locally available pins, workspaces, and cached snapshots.")
+    )]
     NotFound(String),
 
     #[error("chunk not found: {0}")]
-    #[diagnostic(code(loom::blob::not_found))]
+    #[diagnostic(
+        code(loom::blob::not_found),
+        help("Run `loom verify` to check store integrity, or re-fetch from `loom.lock` with `loom fetch`.")
+    )]
     BlobNotFound(String),
 
     #[error("integrity check failed for {kind}: expected {expected}, got {actual}")]
@@ -42,11 +51,17 @@ pub enum LoomError {
     },
 
     #[error("symlink escape or cycle detected at `{path}`: {reason}")]
-    #[diagnostic(code(loom::tree::symlink_invalid))]
+    #[diagnostic(
+        code(loom::tree::symlink_invalid),
+        help("Symlinks stored in Loom must stay within the artifact root without cycles.")
+    )]
     SymlinkInvalid { path: String, reason: String },
 
     #[error("target path projection error for `{path}`: {reason}")]
-    #[diagnostic(code(loom::checkout::projection))]
+    #[diagnostic(
+        code(loom::checkout::projection),
+        help("Check whether the target filesystem supports the names, case distinctions, or symlinks in this artifact.")
+    )]
     Projection { path: String, reason: String },
 
     #[error("cannot check out bare symlink `{path}` without an enclosing directory root")]
@@ -153,13 +168,16 @@ pub enum LoomError {
     },
 
     #[error("network acquisition error for `{url}`: {reason}")]
-    #[diagnostic(code(loom::acquire::network))]
+    #[diagnostic(
+        code(loom::acquire::network),
+        help("Check network connectivity and the source URL, or retry with `--offline` if the artifact is already cached.")
+    )]
     Network { url: String, reason: String },
 
     #[error("artifact `{name}` is not cached locally and `--offline` was specified")]
     #[diagnostic(
         code(loom::checkout::offline_miss),
-        help("Run `loom fetch` while online, or pin the artifact permanently with `loom pin {name}`.")
+        help("Run `loom fetch` while online to cache it locally, then optionally pin it with `loom pin lock:{name}`.")
     )]
     OfflineMiss { name: String },
 

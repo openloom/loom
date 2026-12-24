@@ -380,7 +380,11 @@ fn run_single_config(
 fn main() {
     let workloads = build_workloads();
 
-    println!("=== GATE 1: FastCDC Profile Selection (LooseBlobStore, macOS APFS NVMe) ===");
+    println!(
+        "=== GATE 1: FastCDC Profile Selection (LooseBlobStore, {}/{}) ===",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     println!(
         "| {:<19} | {:<18} | {:<12} | {:>12} | {:>12} | {:>12} | {:>6} | {:<12} | {:<12} | {:<13} |",
         "Workload",

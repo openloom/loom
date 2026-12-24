@@ -11,7 +11,7 @@ use crate::error::{LoomError, Result};
 use crate::fs_meta::{
     DirIdentity, DroppedMetadata, FileIdentity, SwapOutcome, atomic_swap_dirs,
     available_space_bytes, check_host_metadata, check_structural_mode_and_flags,
-    dir_identity_from_meta, dir_identity_no_follow, file_identity_from_meta, rename_noreplace,
+    dir_identity_no_follow, file_identity_from_meta, rename_noreplace,
     sync_dir_barrier, sync_dir_regular, sync_file_regular, verify_local_filesystem,
 };
 use crate::journal::{
@@ -129,10 +129,11 @@ pub fn sync_directory(
         walk_validate_and_chunk_for_sync(&abs_target, source_identity.dev, opts.allow_lossy_metadata, &blob_store)?;
 
     for d in &dropped_meta {
-        eprintln!(
-            "loom sync: dropping {:?} metadata on `{}`: {}",
-            d.class, d.rel_path, d.detail
-        );
+        crate::diag::emit_warning(crate::diag::LoomWarning::DroppedSyncMetadata {
+            class: d.class,
+            rel_path: d.rel_path.clone(),
+            detail: d.detail.clone(),
+        });
     }
 
     maybe_crash(opts.crash_at, CrashPoint::AfterChunks)?;
@@ -460,7 +461,8 @@ fn maybe_crash(configured: Option<CrashPoint>, current: CrashPoint) -> Result<()
 }
 
 /// Startup recovery check invoked under an already-held `ExclusiveLock` (RFC 0003 §1 & §10).
-/// Prints a concise notice to `stderr` for States 1–3; returns `Err(AmbiguousRecovery)` on State 4.
+/// Emits structured [`crate::diag::LoomWarning`] notices for States 1–3; returns
+/// `Err(AmbiguousRecovery)` on State 4.
 pub fn run_startup_recovery_if_needed(
     paths: &StorePaths,
     lock: &ExclusiveLock,
@@ -470,60 +472,71 @@ pub fn run_startup_recovery_if_needed(
         return Ok(Vec::new());
     }
     let actions = recover_all_journals_locked(paths, lock, false)?;
+    let mut first_ambiguous: Option<LoomError> = None;
     for action in &actions {
         match action {
             RecoveryAction::AbortedOriginalIntact { op_uuid, target } => {
-                eprintln!(
-                    "loom recover: aborted interrupted sync {op_uuid} for `{}` (original directory intact)",
-                    target.display()
-                );
+                crate::diag::emit_warning(crate::diag::LoomWarning::StartupRecoveryApplied {
+                    op_uuid: op_uuid.clone(),
+                    target: target.clone(),
+                    summary: "aborted interrupted sync (original directory intact)".to_owned(),
+                });
             }
             RecoveryAction::RestoredBackup { op_uuid, target } => {
-                eprintln!(
-                    "loom recover: restored backup for interrupted sync {op_uuid} at `{}`",
-                    target.display()
-                );
+                crate::diag::emit_warning(crate::diag::LoomWarning::StartupRecoveryApplied {
+                    op_uuid: op_uuid.clone(),
+                    target: target.clone(),
+                    summary: "restored original directory from backup".to_owned(),
+                });
             }
             RecoveryAction::FinalizedInstalledStage {
                 op_uuid,
                 target,
                 snapshot_id,
             } => {
-                eprintln!(
-                    "loom recover: finalized interrupted sync {op_uuid} at `{}` (snapshot {snapshot_id})",
-                    target.display()
-                );
+                crate::diag::emit_warning(crate::diag::LoomWarning::StartupRecoveryApplied {
+                    op_uuid: op_uuid.clone(),
+                    target: target.clone(),
+                    summary: format!("finalized interrupted sync (snapshot {snapshot_id})"),
+                });
             }
             RecoveryAction::ResumedBackupCleanup { op_uuid, target } => {
-                eprintln!(
-                    "loom recover: completed backup cleanup for sync {op_uuid} at `{}`",
-                    target.display()
-                );
+                crate::diag::emit_warning(crate::diag::LoomWarning::StartupRecoveryApplied {
+                    op_uuid: op_uuid.clone(),
+                    target: target.clone(),
+                    summary: "completed backup cleanup".to_owned(),
+                });
             }
             RecoveryAction::Ambiguous {
                 op_uuid,
                 summary,
                 help,
             } => {
-                return Err(LoomError::AmbiguousRecovery {
-                    op_uuid: op_uuid.clone(),
-                    summary: summary.clone(),
-                    help: help.clone(),
-                });
+                if first_ambiguous.is_none() {
+                    first_ambiguous = Some(LoomError::AmbiguousRecovery {
+                        op_uuid: op_uuid.clone(),
+                        summary: summary.clone(),
+                        help: help.clone(),
+                    });
+                }
             }
         }
+    }
+    if let Some(err) = first_ambiguous {
+        return Err(err);
     }
     Ok(actions)
 }
 
 pub fn recover_command(paths: &StorePaths, dry_run: bool) -> Result<Vec<RecoveryAction>> {
     if dry_run {
-        let _lock = paths.acquire_shared()?;
-        let mut cat = match Catalog::open_writable(&paths.catalog_path) {
-            Ok(c) => c,
-            Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
-        };
-        return recover_all_journals_with_catalog(paths, &mut cat, true);
+        // Strictly non-creating inspection: never create store directories, lock files,
+        // or SQLite files while previewing recovery state.
+        let _lock = paths.try_acquire_shared_existing()?;
+        if !paths.journal_dir.exists() {
+            return Ok(Vec::new());
+        }
+        return recover_all_journals_with_catalog(paths, None, true);
     }
     let lock = paths.acquire_exclusive()?;
     recover_all_journals_locked(paths, &lock, false)
@@ -547,7 +560,7 @@ pub fn ack_manual_recovery(paths: &StorePaths, op_uuid: &str) -> Result<()> {
     if let Some(ref j) = parsed_journal
         && j.op_uuid == op_uuid
     {
-        let preview = recover_one_journal(paths, &mut cat, j, true)?;
+        let preview = recover_one_journal(paths, None, j, true)?;
         if !matches!(preview, RecoveryAction::Ambiguous { .. }) {
             return Err(LoomError::SyncPrecondition {
                 path: jpath,
@@ -596,7 +609,9 @@ fn classify_slot(
             if !meta.file_type().is_dir() {
                 return Ok(SlotKind::Other);
             }
-            let id = dir_identity_from_meta(&meta);
+            let Some(id) = dir_identity_no_follow(path)? else {
+                return Ok(SlotKind::Other);
+            };
             if &id == source_id {
                 Ok(SlotKind::Source)
             } else if stage_id == Some(&id) {
@@ -614,12 +629,12 @@ fn recover_all_journals_locked(
     dry_run: bool,
 ) -> Result<Vec<RecoveryAction>> {
     let mut cat = Catalog::open_writable(&paths.catalog_path)?;
-    recover_all_journals_with_catalog(paths, &mut cat, dry_run)
+    recover_all_journals_with_catalog(paths, Some(&mut cat), dry_run)
 }
 
 fn recover_all_journals_with_catalog(
     paths: &StorePaths,
-    cat: &mut Catalog,
+    mut cat: Option<&mut Catalog>,
     dry_run: bool,
 ) -> Result<Vec<RecoveryAction>> {
     let journal_files = list_journal_files(&paths.journal_dir)?;
@@ -666,7 +681,7 @@ fn recover_all_journals_with_catalog(
             continue;
         }
 
-        let action = recover_one_journal(paths, cat, &journal, dry_run)?;
+        let action = recover_one_journal(paths, cat.as_deref_mut(), &journal, dry_run)?;
         actions.push(action);
     }
 
@@ -675,7 +690,7 @@ fn recover_all_journals_with_catalog(
 
 fn recover_one_journal(
     paths: &StorePaths,
-    cat: &mut Catalog,
+    cat: Option<&mut Catalog>,
     journal: &SyncJournal,
     dry_run: bool,
 ) -> Result<RecoveryAction> {
@@ -739,6 +754,7 @@ fn recover_one_journal(
             )));
         }
         if !dry_run {
+            let cat = cat.expect("writable catalog required for non-dry-run recovery");
             finalize_catalog_idempotent(paths, cat, journal, &sid)?;
             if b_slot == SlotKind::Source {
                 fs::remove_dir_all(journal.backup_path())?;
@@ -774,6 +790,7 @@ fn recover_one_journal(
         };
     if state1 {
         if !dry_run {
+            let cat = cat.expect("writable catalog required for non-dry-run recovery");
             if s_slot == SlotKind::Stage {
                 fs::remove_dir_all(journal.stage_path())?;
                 sync_dir_barrier(&journal.parent_path)?;
@@ -797,6 +814,7 @@ fn recover_one_journal(
         && matches!(s_slot, SlotKind::Stage | SlotKind::Absent);
     if state2 {
         if !dry_run {
+            let cat = cat.expect("writable catalog required for non-dry-run recovery");
             fs::rename(journal.backup_path(), &journal.target_path)?;
             sync_dir_barrier(&journal.parent_path)?;
             if dir_identity_no_follow(&journal.target_path)? != Some(journal.source_identity.clone())
@@ -863,6 +881,7 @@ fn recover_one_journal(
         }
 
         if !dry_run {
+            let cat = cat.expect("writable catalog required for non-dry-run recovery");
             finalize_catalog_idempotent(paths, cat, journal, &sid)?;
             if b_slot == SlotKind::Source {
                 let mut updated = journal.clone();
@@ -1070,9 +1089,21 @@ fn validate_sync_target_root(
     let canonical_target = fs::canonicalize(&abs_target)?;
 
     // 2. Non-mount point check (`dev(target) == dev(parent)`).
-    let parent_meta = fs::symlink_metadata(&canonical_parent)?;
-    let parent_id = dir_identity_from_meta(&parent_meta);
-    let source_id = dir_identity_from_meta(&meta);
+    let parent_id = dir_identity_no_follow(&canonical_parent)?.ok_or_else(|| {
+        LoomError::SyncPrecondition {
+            path: abs_target.clone(),
+            reason: "target parent is not a directory".to_owned(),
+            help: None,
+        }
+    })?;
+    let source_id = dir_identity_no_follow(&abs_target)?.ok_or_else(|| {
+        LoomError::SyncPrecondition {
+            path: abs_target.clone(),
+            reason: "target is not a directory".to_owned(),
+            help: None,
+        }
+    })?;
+    let _ = meta;
     if parent_id.dev != source_id.dev || parent_id == source_id {
         return Err(LoomError::SyncPrecondition {
             path: abs_target,

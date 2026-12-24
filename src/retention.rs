@@ -112,13 +112,27 @@ pub struct StatusPinEntry {
     pub unique_reclaimable_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceLockState {
+    Live,
+    Unreadable { reason: String },
+    Stale,
+}
+
 #[derive(Debug, Clone)]
 pub struct StatusWorkspaceEntry {
     pub lockfile_path: PathBuf,
     pub live: bool,
+    pub state: WorkspaceLockState,
     pub artifact_count: usize,
     pub logical_bytes: u64,
     pub unique_reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnreadableJournalEntry {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +147,7 @@ pub struct StatusTier3Entry {
 #[derive(Debug, Clone)]
 pub struct StoreStatusReport {
     pub store_root: PathBuf,
+    pub store_initialized: bool,
     pub total_chunk_count: usize,
     pub total_physical_chunk_bytes: u64,
     pub tier1_protected_bytes: u64,
@@ -142,6 +157,7 @@ pub struct StoreStatusReport {
     pub tier1_pins: Vec<StatusPinEntry>,
     pub tier2_workspaces: Vec<StatusWorkspaceEntry>,
     pub tier3_cache: Vec<StatusTier3Entry>,
+    pub unreadable_journals: Vec<UnreadableJournalEntry>,
 }
 
 // ============================================================================
@@ -661,6 +677,7 @@ struct LockfileRow {
 struct VerifiedLockfiles {
     live_rows: Vec<LockfileRow>,
     stale_keys: Vec<(String, String)>,
+    unreadable_reasons: BTreeMap<String, String>,
 }
 
 fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
@@ -706,6 +723,7 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
 
     let mut live_rows = Vec::new();
     let mut stale_keys = Vec::new();
+    let mut unreadable_reasons = BTreeMap::new();
 
     for (path_str, group) in by_path {
         let p = Path::new(&path_str);
@@ -718,9 +736,12 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
             }
             Err(e) => {
                 // Transient I/O error (e.g. unmounted external drive) -> retain conservatively!
-                eprintln!(
-                    "loom: warning: cannot read lockfile `{path_str}` ({e}); retaining its Tier 2 roots conservatively"
-                );
+                let reason = e.to_string();
+                crate::diag::emit_warning(crate::diag::LoomWarning::UnreadableLockfile {
+                    path: p.to_path_buf(),
+                    reason: reason.clone(),
+                });
+                unreadable_reasons.insert(path_str, reason);
                 live_rows.extend(group);
             }
             Ok(text) => match toml::from_str::<LoomLock>(&text) {
@@ -738,10 +759,22 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
                         }
                     }
                 }
-                Ok(_) | Err(_) => {
-                    eprintln!(
-                        "loom: warning: corrupt or unsupported lockfile `{path_str}`; retaining its Tier 2 roots conservatively"
-                    );
+                Ok(lf) => {
+                    let reason = format!("unsupported lockfile schema version {}", lf.schema);
+                    crate::diag::emit_warning(crate::diag::LoomWarning::CorruptLockfile {
+                        path: p.to_path_buf(),
+                        reason: reason.clone(),
+                    });
+                    unreadable_reasons.insert(path_str, reason);
+                    live_rows.extend(group);
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    crate::diag::emit_warning(crate::diag::LoomWarning::CorruptLockfile {
+                        path: p.to_path_buf(),
+                        reason: reason.clone(),
+                    });
+                    unreadable_reasons.insert(path_str, reason);
                     live_rows.extend(group);
                 }
             },
@@ -751,6 +784,7 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
     Ok(VerifiedLockfiles {
         live_rows,
         stale_keys,
+        unreadable_reasons,
     })
 }
 
@@ -795,10 +829,34 @@ struct Tier3Candidate {
 /// Full three-tier RFC 0004 GC (callable with `--dry-run`, `--cache-budget`, `--prune-cache`).
 pub fn gc_three_tier(paths: &StorePaths, opts: GcOptions) -> Result<ExtendedGcReport> {
     if opts.dry_run {
-        let _lock = paths.acquire_shared()?;
-        let mut cat = match Catalog::open_writable(&paths.catalog_path) {
-            Ok(c) => c,
-            Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
+        // Strictly non-creating inspection: never create store directories, lock files,
+        // or SQLite files during `--dry-run`.
+        let _lock = paths.try_acquire_shared_existing()?;
+        let cfg = LoomConfig::load_for_store(&paths.root)?;
+        let budget = if opts.prune_cache {
+            0
+        } else {
+            opts.cache_budget_override.unwrap_or(cfg.cache_budget_bytes)
+        };
+        let Some(mut cat) = Catalog::open_readonly_consistent(&paths.catalog_path)? else {
+            if paths.exists_on_disk() {
+                return Err(LoomError::Catalog(format!(
+                    "store at `{}` is missing `catalog.sqlite`; run `loom catalog rebuild`",
+                    paths.root.display()
+                )));
+            }
+            return Ok(ExtendedGcReport {
+                base: GcReport::default(),
+                tier1_roots: 0,
+                tier2_live_lockfiles: 0,
+                stale_lockfile_rows_pruned: 0,
+                tier3_band_a_evicted: 0,
+                tier3_band_b_evicted: 0,
+                tier3_retained: 0,
+                evictable_bytes_before: 0,
+                evictable_bytes_after: 0,
+                budget_bytes: budget,
+            });
         };
         let blob_store =
             LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
@@ -1320,11 +1378,31 @@ pub(crate) fn run_three_tier_gc_locked(
 // ============================================================================
 
 pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
-    let _lock = paths.acquire_shared()?;
+    // Strictly non-creating inspection: never create store directories, lock files,
+    // or SQLite files when checking status.
+    let _lock = paths.try_acquire_shared_existing()?;
     let cfg = LoomConfig::load_for_store(&paths.root)?;
-    let cat = match Catalog::open_writable(&paths.catalog_path) {
-        Ok(c) => c,
-        Err(_) => Catalog::open_readonly(&paths.catalog_path)?,
+    let Some(cat) = Catalog::open_readonly_consistent(&paths.catalog_path)? else {
+        if paths.exists_on_disk() {
+            return Err(LoomError::Catalog(format!(
+                "store at `{}` is missing `catalog.sqlite`; run `loom catalog rebuild`",
+                paths.root.display()
+            )));
+        }
+        return Ok(StoreStatusReport {
+            store_root: paths.root.clone(),
+            store_initialized: false,
+            total_chunk_count: 0,
+            total_physical_chunk_bytes: 0,
+            tier1_protected_bytes: 0,
+            tier2_protected_bytes: 0,
+            tier3_evictable_bytes: 0,
+            cache_budget_bytes: cfg.cache_budget_bytes,
+            tier1_pins: Vec::new(),
+            tier2_workspaces: Vec::new(),
+            tier3_cache: Vec::new(),
+            unreadable_journals: Vec::new(),
+        });
     };
     let blob_store = LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
 
@@ -1403,9 +1481,18 @@ pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
     }
 
     let mut journal_snap_ids: Vec<(String, String)> = Vec::new(); // (op_uuid, snapshot_id)
+    let mut unreadable_journals: Vec<UnreadableJournalEntry> = Vec::new();
     for jp in list_journal_files(&paths.journal_dir)? {
-        if let Ok(j) = read_journal_file(&jp) {
-            journal_snap_ids.push((j.op_uuid, j.snapshot_id));
+        match read_journal_file(&jp) {
+            Ok(j) => journal_snap_ids.push((j.op_uuid, j.snapshot_id)),
+            Err(e) => {
+                let reason = e.to_string();
+                crate::diag::emit_warning(crate::diag::LoomWarning::UnreadableJournal {
+                    path: jp.clone(),
+                    reason: reason.clone(),
+                });
+                unreadable_journals.push(UnreadableJournalEntry { path: jp, reason });
+            }
         }
     }
 
@@ -1571,9 +1658,16 @@ pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
                 .filter_map(|s| snap_info.get(s))
                 .map(|i| i.logical_bytes)
                 .sum();
+            let state = match verified_lf.unreadable_reasons.get(lp) {
+                Some(reason) => WorkspaceLockState::Unreadable {
+                    reason: reason.clone(),
+                },
+                None => WorkspaceLockState::Live,
+            };
             StatusWorkspaceEntry {
                 lockfile_path: PathBuf::from(lp),
                 live: true,
+                state,
                 artifact_count: sids.len(),
                 logical_bytes: logical,
                 unique_reclaimable_bytes: unique_bytes_for(&GroupKey::Workspace(lp.clone())),
@@ -1584,6 +1678,7 @@ pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
         tier2_workspaces.push(StatusWorkspaceEntry {
             lockfile_path: PathBuf::from(lp),
             live: false,
+            state: WorkspaceLockState::Stale,
             artifact_count: count,
             logical_bytes: 0,
             unique_reclaimable_bytes: 0,
@@ -1606,6 +1701,7 @@ pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
 
     Ok(StoreStatusReport {
         store_root: paths.root.clone(),
+        store_initialized: true,
         total_chunk_count: all_disk_chunks.len(),
         total_physical_chunk_bytes,
         tier1_protected_bytes: t1_chunks.values().sum(),
@@ -1615,5 +1711,6 @@ pub fn store_status(paths: &StorePaths) -> Result<StoreStatusReport> {
         tier1_pins,
         tier2_workspaces,
         tier3_cache,
+        unreadable_journals,
     })
 }
