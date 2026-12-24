@@ -139,7 +139,7 @@ pub fn dir_identity_no_follow(path: &Path) -> io::Result<Option<DirIdentity>> {
             }
             #[cfg(windows)]
             {
-                return Ok(Some(windows_file_id_no_follow(path)?));
+                Ok(Some(windows_file_id_no_follow(path)?))
             }
             #[cfg(not(windows))]
             {

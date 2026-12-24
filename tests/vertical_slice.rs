@@ -164,6 +164,7 @@ fn e1_e2_ingest_checkout_subtree_cow_isolation_and_corruption_detection() {
     #[cfg(not(unix))]
     {
         let mut perms = fs::metadata(&chunk_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         fs::set_permissions(&chunk_path, perms).unwrap();
     }
@@ -751,6 +752,7 @@ fn review_regressions_edge_cases_and_safety_guards() {
     #[cfg(not(unix))]
     {
         let mut perms = fs::metadata(&rpath).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         fs::set_permissions(&rpath, perms).unwrap();
     }

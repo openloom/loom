@@ -157,6 +157,7 @@ impl BlobStore for LooseBlobStore {
             if let Ok(meta) = fs::metadata(&path) {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&path, perms);
                 }
@@ -541,6 +542,7 @@ mod tests {
             #[cfg(not(unix))]
             {
                 let mut perms = fs::metadata(&cloned_path).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 fs::set_permissions(&cloned_path, perms).unwrap();
             }
@@ -568,6 +570,7 @@ mod tests {
         #[cfg(not(unix))]
         {
             let mut perms = fs::metadata(&blob_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             fs::set_permissions(&blob_path, perms).unwrap();
         }
