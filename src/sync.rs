@@ -11,7 +11,7 @@ use crate::error::{LoomError, Result};
 use crate::fs_meta::{
     DirIdentity, DroppedMetadata, FileIdentity, SwapOutcome, atomic_swap_dirs,
     available_space_bytes, check_host_metadata, check_structural_mode_and_flags,
-    dir_identity_no_follow, file_identity_from_meta, rename_noreplace,
+    dir_identity_no_follow, file_identity_from_handle, file_identity_no_follow, rename_noreplace,
     sync_dir_barrier, sync_dir_regular, sync_file_regular, verify_local_filesystem,
 };
 use crate::journal::{
@@ -1200,7 +1200,7 @@ fn walk_validate_and_chunk_for_sync(
         *dirs_count += 1;
 
         let dir_meta = fs::symlink_metadata(abs_dir)?;
-        let dir_id = file_identity_from_meta(&dir_meta);
+        let dir_id = file_identity_no_follow(abs_dir, &dir_meta)?;
         if dir_id.dev != expected_dev {
             return Err(LoomError::SyncPrecondition {
                 path: abs_dir.to_path_buf(),
@@ -1246,7 +1246,7 @@ fn walk_validate_and_chunk_for_sync(
         let mut tree_entries = Vec::with_capacity(raw_entries.len());
         for (name, path) in raw_entries {
             let pre_meta = fs::symlink_metadata(&path)?;
-            let pre_id = file_identity_from_meta(&pre_meta);
+            let pre_id = file_identity_no_follow(&path, &pre_meta)?;
             if pre_id.dev != expected_dev {
                 return Err(LoomError::SyncPrecondition {
                     path,
@@ -1309,8 +1309,12 @@ fn walk_validate_and_chunk_for_sync(
 
                 // Stage 1 & Stage 2 quiescence: open O_NOFOLLOW, stat handle before & after read!
                 let file = open_file_no_follow(&path)?;
-                let fd_pre_id = file_identity_from_meta(&file.metadata()?);
-                if fd_pre_id.dev != pre_id.dev || fd_pre_id.ino_lo != pre_id.ino_lo {
+                let fd_pre_meta = file.metadata()?;
+                let fd_pre_id = file_identity_from_handle(&file, &fd_pre_meta)?;
+                if fd_pre_id.dev != pre_id.dev
+                    || fd_pre_id.ino_hi != pre_id.ino_hi
+                    || fd_pre_id.ino_lo != pre_id.ino_lo
+                {
                     return Err(LoomError::QuiescenceViolation {
                         path,
                         detail: "file replaced between readdir and open".to_owned(),
@@ -1328,10 +1332,13 @@ fn walk_validate_and_chunk_for_sync(
                     }
                 })?;
 
-                let fd_post_id = file_identity_from_meta(&file.metadata()?);
-                let path_post_id = file_identity_from_meta(&fs::symlink_metadata(&path)?);
+                let fd_post_meta = file.metadata()?;
+                let fd_post_id = file_identity_from_handle(&file, &fd_post_meta)?;
+                let path_post_meta = fs::symlink_metadata(&path)?;
+                let path_post_id = file_identity_no_follow(&path, &path_post_meta)?;
                 if fd_post_id != fd_pre_id
                     || path_post_id.dev != fd_pre_id.dev
+                    || path_post_id.ino_hi != fd_pre_id.ino_hi
                     || path_post_id.ino_lo != fd_pre_id.ino_lo
                 {
                     return Err(LoomError::QuiescenceViolation {
@@ -1483,7 +1490,8 @@ fn verify_quiescence(
             let path = item.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("stat `{}`: {e}", path.display()))?;
-            let id = file_identity_from_meta(&meta);
+            let id = file_identity_no_follow(&path, &meta)
+                .map_err(|e| format!("file_id `{}`: {e}", path.display()))?;
             if id.dev != expected_dev {
                 return Err(format!("mount appeared at `{}`", path.display()));
             }

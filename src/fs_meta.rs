@@ -158,12 +158,38 @@ fn windows_wide_path(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn windows_file_id_from_raw_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<DirIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let id_bytes = info.FileId.Identifier;
+    let ino_lo = u64::from_le_bytes(id_bytes[0..8].try_into().unwrap());
+    let ino_hi = u64::from_le_bytes(id_bytes[8..16].try_into().unwrap());
+    Ok(DirIdentity {
+        dev: info.VolumeSerialNumber,
+        ino_hi,
+        ino_lo,
+    })
+}
+
+#[cfg(windows)]
 fn windows_file_id_no_follow(path: &Path) -> io::Result<DirIdentity> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     let wide = windows_wide_path(path);
@@ -181,34 +207,11 @@ fn windows_file_id_no_follow(path: &Path) -> io::Result<DirIdentity> {
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    let err = if ok == 0 {
-        Some(io::Error::last_os_error())
-    } else {
-        None
-    };
+    let res = windows_file_id_from_raw_handle(handle);
     unsafe {
         CloseHandle(handle);
     }
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let id_bytes = info.FileId.Identifier;
-    let ino_lo = u64::from_le_bytes(id_bytes[0..8].try_into().unwrap());
-    let ino_hi = u64::from_le_bytes(id_bytes[8..16].try_into().unwrap());
-    Ok(DirIdentity {
-        dev: info.VolumeSerialNumber,
-        ino_hi,
-        ino_lo,
-    })
+    res
 }
 
 #[cfg(windows)]
@@ -293,6 +296,41 @@ pub fn dir_identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
             ino_lo: 0,
         }
     }
+}
+
+pub fn file_identity_no_follow(path: &Path, meta: &fs::Metadata) -> io::Result<FileIdentity> {
+    #[allow(unused_mut)]
+    let mut id = file_identity_from_meta(meta);
+    #[cfg(windows)]
+    {
+        let win_id = windows_file_id_no_follow(path)?;
+        id.dev = win_id.dev;
+        id.ino_hi = win_id.ino_hi;
+        id.ino_lo = win_id.ino_lo;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    Ok(id)
+}
+
+pub fn file_identity_from_handle(file: &File, meta: &fs::Metadata) -> io::Result<FileIdentity> {
+    #[allow(unused_mut)]
+    let mut id = file_identity_from_meta(meta);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let win_id = windows_file_id_from_raw_handle(file.as_raw_handle())?;
+        id.dev = win_id.dev;
+        id.ino_hi = win_id.ino_hi;
+        id.ino_lo = win_id.ino_lo;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+    }
+    Ok(id)
 }
 
 pub fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {

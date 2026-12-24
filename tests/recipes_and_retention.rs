@@ -105,6 +105,7 @@ fn build_zip_bytes(files: &[(&str, u32, &[u8])], symlinks: &[(&str, &str)]) -> V
         let mut zw = zip::ZipWriter::new(&mut cur);
         for &(name, mode, data) in files {
             let opts = SimpleFileOptions::default()
+                .system(zip::System::Unix)
                 .compression_method(zip::CompressionMethod::Deflated)
                 .unix_permissions(mode);
             zw.start_file(name, opts).unwrap();
@@ -112,6 +113,7 @@ fn build_zip_bytes(files: &[(&str, u32, &[u8])], symlinks: &[(&str, &str)]) -> V
         }
         for &(name, target) in symlinks {
             let opts = SimpleFileOptions::default()
+                .system(zip::System::Unix)
                 .compression_method(zip::CompressionMethod::Stored);
             zw.add_symlink(name, target, opts).unwrap();
         }
