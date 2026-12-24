@@ -1,0 +1,303 @@
+---
+const studyId = `loom-indep-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<section class="loom-study not-content" id={studyId} aria-label="Interactive file independence study">
+  <div class="loom-study-head">
+    <h3 class="loom-study-title">Study 2: Are these really independent files?</h3>
+    <div class="loom-control-group" role="group" aria-label="Materialization mode">
+      <button type="button" class="loom-seg-btn" data-mode="cow" aria-pressed="true">
+        CoW clone (APFS / XFS / ReFS)
+      </button>
+      <button type="button" class="loom-seg-btn" data-mode="copy" aria-pressed="false">
+        Verified copy (ext4 / NTFS)
+      </button>
+      <button type="button" class="loom-seg-btn" data-mode="hardlink" data-danger="true" aria-pressed="false">
+        Hardlink (rejected by Loom)
+      </button>
+    </div>
+  </div>
+
+  <div class="loom-controls-bar">
+    <div class="loom-control-group" role="group" aria-label="File size shape">
+      <span class="loom-control-label">File shape</span>
+      <button type="button" class="loom-seg-btn" data-shape="single" aria-pressed="true">
+        Single chunk (64 KiB header)
+      </button>
+      <button type="button" class="loom-seg-btn" data-shape="multi" aria-pressed="false">
+        Multi-chunk (24 MiB binary)
+      </button>
+    </div>
+  </div>
+
+  <div class="loom-action-row">
+    <span class="loom-control-label">Mutate Worktree A</span>
+    <button type="button" class="loom-action-btn" data-act="edit" aria-pressed="false">
+      Edit 1 byte in Worktree A
+    </button>
+    <button type="button" class="loom-action-btn" data-act="chmod" aria-pressed="false">
+      chmod +x in Worktree A
+    </button>
+    <button type="button" class="loom-preset-btn" data-act="reset">Reset</button>
+  </div>
+
+  <div class="loom-lanes" data-lanes></div>
+
+  <div class="loom-extents">
+    <div class="loom-extents-head" data-extents-head>Physical disk extents (illustrative model)</div>
+    <div class="loom-extent-list" data-extents-list></div>
+  </div>
+
+  <div class="loom-summary-prose" data-prose aria-live="polite"></div>
+
+  <p class="loom-caveat">
+    Illustrative filesystem model (not a live OS extent query). On macOS APFS, Linux XFS/btrfs,
+    and Windows ReFS Dev Drive, single-chunk files share physical extents until modified;
+    multi-chunk files deduplicate across versions in the store and assemble into independent
+    working files on checkout.
+  </p>
+</section>
+
+<script define:vars={{ studyId }}>
+  (() => {
+    const root = document.getElementById(studyId);
+    if (!root) return;
+
+    let mode = "cow"; // "cow" | "copy" | "hardlink"
+    let shape = "single"; // "single" | "multi"
+    let edited = false;
+    let chmodded = false;
+
+    const lanesEl = root.querySelector("[data-lanes]");
+    const extentsHeadEl = root.querySelector("[data-extents-head]");
+    const extentsListEl = root.querySelector("[data-extents-list]");
+    const proseEl = root.querySelector("[data-prose]");
+
+    function render() {
+      const isSingle = shape === "single";
+      const fileName = isSingle ? "sdk.h" : "compiler.bin";
+      const fileSize = isSingle ? "64 KiB" : "24 MiB";
+      const origContent = isSingle ? "#define SDK_VER 320" : "ELF [48 FastCDC chunks]";
+      const editedContent = isSingle ? "#define SDK_VER 999" : "ELF [chunk 0 patched]";
+      const origMode = isSingle ? "0644" : "0755";
+      const newMode = isSingle ? "0755" : "0777";
+
+      // Hardlinks only apply to single-file blobs (for multi-chunk, hardlinking isn't even possible,
+      // and on single-chunk it aliases one inode across store + both worktrees).
+      const hardlinkActive = mode === "hardlink" && isSingle;
+      const hardlinkCorrupted = hardlinkActive && (edited || chmodded);
+
+      const storeContent = hardlinkActive && edited ? editedContent : origContent;
+      const storeMode = hardlinkActive && chmodded ? newMode : (isSingle ? "0444" : "0444");
+      const wtAContent = edited ? editedContent : origContent;
+      const wtAMode = chmodded ? newMode : origMode;
+      const wtBContent = hardlinkActive && edited ? editedContent : origContent;
+      const wtBMode = hardlinkActive && chmodded ? newMode : origMode;
+
+      const storeInode = hardlinkActive ? "inode #4091" : (isSingle ? "inode #4091" : "48 chunk blobs");
+      const wtAInode = hardlinkActive ? "inode #4091 (same!)" : "inode #8102";
+      const wtBInode = hardlinkActive ? "inode #4091 (same!)" : "inode #8103";
+
+      const lanes = [
+        {
+          name: "Store",
+          path: isSingle ? "~/.loom/store/v1/chunks/b6/b6a7…" : "~/.loom/store/v1/chunks/ (48 blobs)",
+          content: storeContent,
+          mode: storeMode,
+          inode: storeInode,
+          status: hardlinkCorrupted ? "corrupted" : "clean",
+          tag: hardlinkCorrupted ? "CORRUPTED" : "BLAKE3 verified",
+          tagClass: hardlinkCorrupted ? "is-danger" : "",
+        },
+        {
+          name: "Worktree A",
+          path: `../wt-a/.tools/${fileName}`,
+          content: wtAContent,
+          mode: wtAMode,
+          inode: wtAInode,
+          status: hardlinkCorrupted ? "corrupted" : (edited || chmodded ? "private" : "clean"),
+          tag: hardlinkCorrupted ? "aliased write" : (edited || chmodded ? "modified" : "unchanged"),
+          tagClass: hardlinkCorrupted ? "is-danger" : (edited || chmodded ? "is-changed" : ""),
+        },
+        {
+          name: "Worktree B",
+          path: `../wt-b/.tools/${fileName}`,
+          content: wtBContent,
+          mode: wtBMode,
+          inode: wtBInode,
+          status: hardlinkCorrupted ? "corrupted" : "clean",
+          tag: hardlinkCorrupted ? "CHANGED UNEXPECTEDLY" : "isolated",
+          tagClass: hardlinkCorrupted ? "is-danger" : "",
+        },
+      ];
+
+      lanesEl.innerHTML = lanes
+        .map(
+          (l) => `
+          <div class="loom-lane" data-status="${l.status}">
+            <div class="loom-lane-head">
+              <span class="loom-lane-name">${l.name}</span>
+              <span class="loom-lane-tag ${l.tagClass}">${l.tag}</span>
+            </div>
+            <div class="loom-lane-path" title="${l.path}">${l.path}</div>
+            <div class="loom-lane-content">${l.content}</div>
+            <div class="loom-lane-meta">
+              <span>mode ${l.mode}</span>
+              <span>${l.inode}</span>
+            </div>
+          </div>`,
+        )
+        .join("");
+
+      // Physical extents illustration
+      let extents = [];
+      let totalDisk = "";
+      if (isSingle) {
+        if (mode === "cow") {
+          if (edited) {
+            extents = [
+              { id: "extent #1", blocks: ["shared", "shared", "shared", "shared"], owners: "Store + Worktree B (64 KiB)", danger: false },
+              { id: "extent #2", blocks: ["private", "private", "private", "private"], owners: "Worktree A private copy (64 KiB)", danger: false },
+            ];
+            totalDisk = "128 KiB physical (split on write)";
+          } else {
+            extents = [
+              { id: "extent #1", blocks: ["shared", "shared", "shared", "shared"], owners: "Store + Worktree A + Worktree B (64 KiB shared)", danger: false },
+            ];
+            totalDisk = "64 KiB physical for all 3 paths";
+          }
+        } else if (mode === "copy") {
+          extents = [
+            { id: "extent #1", blocks: ["shared", "shared", "shared", "shared"], owners: "Store (64 KiB)", danger: false },
+            { id: "extent #2", blocks: edited ? ["private", "private", "private", "private"] : ["shared", "shared", "shared", "shared"], owners: "Worktree A (64 KiB)", danger: false },
+            { id: "extent #3", blocks: ["shared", "shared", "shared", "shared"], owners: "Worktree B (64 KiB)", danger: false },
+          ];
+          totalDisk = "192 KiB physical (3 independent allocations)";
+        } else {
+          // hardlink
+          extents = [
+            {
+              id: "inode #4091",
+              blocks: hardlinkCorrupted
+                ? ["corrupted", "corrupted", "corrupted", "corrupted"]
+                : ["shared", "shared", "shared", "shared"],
+              owners: hardlinkCorrupted
+                ? "Store + Worktree A + Worktree B — ALL MUTATED TOGETHER"
+                : "Store + Worktree A + Worktree B (one shared inode, 64 KiB)",
+              danger: hardlinkCorrupted,
+            },
+          ];
+          totalDisk = hardlinkCorrupted ? "64 KiB physical — store digest broken!" : "64 KiB physical (fragile alias)";
+        }
+      } else {
+        // Multi-chunk 24 MiB file: FastCDC blobs in store, assembled files in worktrees
+        extents = [
+          { id: "chunks/ (48)", blocks: ["shared", "shared", "shared", "shared", "shared", "shared"], owners: "Store FastCDC blobs (24 MiB; reused ~95% across SDK v1→v2)", danger: false },
+          {
+            id: "assembled A",
+            blocks: edited
+              ? ["private", "shared", "shared", "shared", "shared", "shared"]
+              : ["shared", "shared", "shared", "shared", "shared", "shared"],
+            owners: edited ? "Worktree A assembled file (24 MiB, chunk 0 modified)" : "Worktree A assembled file (24 MiB)",
+            danger: false,
+          },
+          { id: "assembled B", blocks: ["shared", "shared", "shared", "shared", "shared", "shared"], owners: "Worktree B assembled file (24 MiB, untouched)", danger: false },
+        ];
+        totalDisk = "72 MiB physical across store + 2 checkouts (deduped across versions inside store)";
+      }
+
+      extentsHeadEl.textContent = `Physical disk extents (${fileSize} file) — ${totalDisk}`;
+      extentsListEl.innerHTML = extents
+        .map(
+          (ex) => `
+          <div class="loom-extent-row">
+            <span class="loom-extent-id">${ex.id}</span>
+            <div class="loom-extent-blocks">
+              ${ex.blocks.map((k) => `<span class="loom-extent-block" data-kind="${k}"></span>`).join("")}
+            </div>
+            <span class="loom-extent-owners ${ex.danger ? "is-danger" : ""}">${ex.owners}</span>
+          </div>`,
+        )
+        .join("");
+
+      // Explanation prose
+      if (!isSingle) {
+        if (mode === "hardlink") {
+          proseEl.innerHTML =
+            "A 24 MiB file split into 48 FastCDC chunks <strong>cannot be hardlinked as one file at all</strong> without keeping a second full assembled copy in the store. Loom skips the extra hot-copy layer and streams verified chunks directly into independent files in each worktree — deduplicating across SDK versions inside the store while keeping every checkout safely mutable.";
+        } else if (edited || chmodded) {
+          proseEl.innerHTML =
+            "Because multi-chunk files are stream-assembled into ordinary files on checkout (APFS does not support sub-file extent cloning), mutating Worktree A touches only Worktree A. The 48 store chunks remain intact and still deduplicate ~95% of bytes when you ingest SDK v3.3 next week.";
+        } else {
+          proseEl.innerHTML =
+            "Important distinction: <strong>the store deduplicates large binaries across versions even when checkouts assemble separate files.</strong> Try editing a byte or running <code>chmod +x</code> in Worktree A — Worktree B and the store never see it.";
+        }
+      } else if (mode === "cow") {
+        if (edited && chmodded) {
+          proseEl.innerHTML =
+            "The filesystem split Worktree A's data into a private extent on write, and its mode bits live on Worktree A's own inode (<code>#8102</code>). Store and Worktree B still share the untouched <code>64 KiB</code> extent.";
+        } else if (edited) {
+          proseEl.innerHTML =
+            "Copy-on-write allocated a new private extent for Worktree A at the moment of the write. Worktree B and the store keep sharing the original untouched extent — zero extra disk until an edit actually happens.";
+        } else if (chmodded) {
+          proseEl.innerHTML =
+            "Because each CoW clone has its own inode, changing permissions in Worktree A changes only inode <code>#8102</code> while still sharing the exact same <code>64 KiB</code> data extent with the store and Worktree B.";
+        } else {
+          proseEl.innerHTML =
+            "All three paths have separate inodes but share one <code>64 KiB</code> physical extent on APFS, XFS, btrfs, or Windows ReFS. Click <strong>Edit 1 byte</strong> or <strong>chmod +x</strong> to watch isolation hold.";
+        }
+      } else if (mode === "copy") {
+        proseEl.innerHTML =
+          edited || chmodded
+            ? "On filesystems without copy-on-write cloning (such as ext4 or NTFS), Loom streams a verified copy per checkout. Isolation works identically — editing or changing permissions in Worktree A cannot reach Worktree B or the store."
+            : "On ext4 or NTFS, Loom falls back automatically from cloning to a BLAKE3-verified copy. Checkouts use separate disk blocks from the start and behave identically as ordinary files.";
+      } else {
+        // single-chunk hardlink
+        if (hardlinkCorrupted) {
+          proseEl.innerHTML =
+            "<strong>This is why Loom refuses to use hardlinks.</strong> Even a read-only <code>0444</code> store blob can be made writable or overwritten by the same user, and every hardlink shares one inode — so one edit or <code>chmod</code> in Worktree A silently corrupts both Worktree B and <code>~/.loom/store</code>.";
+        } else {
+          proseEl.innerHTML =
+            "Hardlinks look free before anyone writes. Click <strong>Edit 1 byte</strong> or <strong>chmod +x</strong> in Worktree A to see why sharing an inode breaks both sibling worktrees and store integrity.";
+        }
+      }
+
+      root.querySelectorAll("[data-mode]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+      });
+      root.querySelectorAll("[data-shape]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.shape === shape));
+      });
+      root.querySelector('[data-act="edit"]').setAttribute("aria-pressed", String(edited));
+      root.querySelector('[data-act="chmod"]').setAttribute("aria-pressed", String(chmodded));
+    }
+
+    root.querySelectorAll("[data-mode]").forEach((b) => {
+      b.addEventListener("click", () => {
+        mode = b.dataset.mode;
+        render();
+      });
+    });
+    root.querySelectorAll("[data-shape]").forEach((b) => {
+      b.addEventListener("click", () => {
+        shape = b.dataset.shape;
+        render();
+      });
+    });
+    root.querySelector('[data-act="edit"]').addEventListener("click", () => {
+      edited = !edited;
+      render();
+    });
+    root.querySelector('[data-act="chmod"]').addEventListener("click", () => {
+      chmodded = !chmodded;
+      render();
+    });
+    root.querySelector('[data-act="reset"]').addEventListener("click", () => {
+      edited = false;
+      chmodded = false;
+      render();
+    });
+
+    render();
+  })();
+</script>

@@ -1,0 +1,113 @@
+---
+title: Loom as Infrastructure
+description: The four small primitives underneath Loom, and the developer tools and workflows that become straightforward once you have them.
+---
+
+import IndependenceStudy from '../../../components/IndependenceStudy.astro';
+
+Most people meet Loom through one concrete problem: giving multiple Git
+worktrees their own copies of a large compiler SDK or test corpus.
+
+Underneath that workflow, Loom is four small, composable pieces — similar to
+how Git's everyday commands sit on top of blobs, trees, and commits. Once you
+see those four pieces clearly, it becomes easy to spot other workflows where
+Loom works well as local infrastructure without running a service or inventing
+a custom cache.
+
+## The four pieces underneath Loom
+
+### 1. One stable digest for an entire directory tree
+
+Every directory in Loom has a canonical `TreeDigest` (`blake3:...`) computed
+only from relative UTF-8 paths, file contents, executable bits, and relative
+symlinks — never timestamps, owner IDs, archive compression, or local storage
+layout.
+
+That means the exact same SDK or test corpus produces the exact same
+`blake3:...` digest whether it was unpacked from `.tar.zst`, unzipped from
+`.zip`, or ingested from a local directory on macOS, Linux, or Windows. Two
+tools or two machines can verify they are looking at identical filesystem
+inputs with one 64-character hash.
+
+### 2. Content-defined chunks decoupled from logical identity
+
+Files larger than `128 KiB` are split with FastCDC (`128 / 512 / 2048 KiB`),
+and each file's chunk list is stored in a separate `ChunkMap` object rather
+than baked into its `Tree` identity.
+
+Insert 2 KiB in the middle of a 24 MiB binary and the new version still reuses
+around 95% of its chunks in `~/.loom/store` — without changing how directories
+are addressed, and without invalidating `loom.lock` if Loom later adds a better
+chunker.
+
+### 3. Ordinary, independently writable files on checkout
+
+Every checkout produces normal files and directories with no daemon, no FUSE
+mount, no `.loom-receipt` file dropped into your workspace, and no hardlink
+aliasing. Any compiler, editor, test runner, or `rm -rf` works without knowing
+Loom exists.
+
+Try toggling filesystem modes and file shapes below to see what actually
+happens on disk when one worktree edits or changes permissions on a checked-out
+file:
+
+<IndependenceStudy />
+
+### 4. Three-tier retention over one shared chunk graph
+
+Everything ingested or fetched into `~/.loom/store/v1/` shares the same chunk
+pool, governed by three explicit root tiers:
+
+- **Tier 1 (Explicit pins):** Stay forever until you run `loom unpin`, backed
+  by checksummed `snapshots/<id>.meta` files so even deleting `catalog.sqlite`
+  loses zero pinned data.
+- **Tier 2 (Live `loom.lock` workspaces):** Stay alive as long as a project's
+  `loom.lock` on disk still references them.
+- **Tier 3 (Budgeted cache):** Everything else expires automatically under a
+  default `20 GiB` budget, evicting re-downloadable recipes before local
+  snapshots.
+
+Any tool built on Loom inherits cross-project deduplication and bounded disk
+cleanup automatically.
+
+---
+
+## What becomes straightforward to build on top
+
+You do not need to fold every workflow into Loom's CLI. Small, focused tools
+and project scripts can compose `loom lock`, `loom fetch --frozen`,
+`loom checkout --offline --frozen`, and `loom ingest` directly:
+
+- **Cold worktree hydration for branches and coding agents:** Let Git own
+  source code and let Loom populate `.tools/`, SDKs, or test corpora into each
+  fresh worktree offline — and record the exact `TreeDigest` each agent attempt
+  ran against.
+- **Immutable media or benchmark evidence with cheap editable forks:** Capture
+  a heavy recording or dataset once with `loom ingest`, then let multiple cuts,
+  experiments, or reports reference that verified `blake3:...` tree without
+  duplicating gigabytes of raw inputs.
+- **Disposable bug-repro fixtures:** Pin a tricky input directory once, check
+  out `attempt-a` and `attempt-b` in milliseconds, mutate one destructively,
+  and fork a clean `attempt-c` whenever you want.
+- **Cross-platform release archive checks:** Lock two release tarballs with
+  `loom.toml`, verify declared `platforms` portability across Linux, macOS,
+  and Windows (catching Windows reserved names and case or Unicode collisions
+  even on Linux/macOS), and inspect how much binary content changed between
+  releases.
+- **Local build-matrix playgrounds:** Check out combinations of two compiler
+  versions × three test corpora into isolated directories, run the suite, and
+  compare output trees with exact input provenance.
+
+## Where Loom draws the line
+
+Keeping the core small is what makes it trustworthy as infrastructure:
+
+- **Not a package solver or build script runner:** Keep using Cargo, pnpm, or
+  Make for dependency solving and compilation; Loom handles the static file
+  trees they sit beside.
+- **Not a network transport or daemon:** Cross-machine sharing happens through
+  portable recipes (`loom.toml` / `loom.lock`) or explicit archive transfers
+  verified against a `TreeDigest`, never a background server.
+- **Not for 32 GiB sparse VM disk images:** Loom materializes dense ordinary
+  files and enforces archive bomb ceilings (`16 GiB`, `100×` expansion) so
+  untrusted archives stay safe.

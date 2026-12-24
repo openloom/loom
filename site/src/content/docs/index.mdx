@@ -1,18 +1,20 @@
 ---
 title: Give each worktree its own copy of a large SDK
-description: Ordinary independent file trees backed by a daemonless, content-addressed local store.
+description: Ordinary independent file trees for SDKs, test corpora, and archives — backed by a daemonless local store.
 ---
 
 import SharedStorageStudy from '../../components/SharedStorageStudy.astro';
 
 Your compiler, editor, and tests can modify checked-out files in one worktree
-without affecting another worktree or corrupting the store. Loom stores
-repeated content once in a local directory, uses filesystem cloning where the
-volume supports it, and requires no background daemon, account, or FUSE mount.
+without affecting another worktree or corrupting the store. Whether your
+project depends on a compiler SDK, a multi-gigabyte test corpus, a downloaded
+release archive, or a local directory snapshot, Loom stores repeated chunks
+once on disk, uses filesystem cloning where the volume supports it, and runs
+with no background daemon, account, or FUSE mount.
 
-- **What does someone need besides your Git checkout?** Declare a compiler
-  toolchain, test corpus, or archive in `loom.toml`, pin its contents in
-  `loom.lock`, and materialize independent working copies offline.
+- **Declarative or local:** Describe remote or local archives in `loom.toml`
+  and pin their contents in `loom.lock`, or snapshot any local directory once
+  with `loom ingest`.
 - **Real files everywhere:** Every checkout is an ordinary directory tree —
   never hardlinked aliases and never a virtual filesystem. Delete a checkout
   with `rm -rf` and nothing in Loom breaks.
@@ -26,7 +28,7 @@ loom fetch --frozen
 loom checkout --offline --frozen lock:sdk ../feature-fix/.tools/sdk
 ```
 
-[Start the first five minutes →](/getting-started/) · [When to use something else →](/compare/)
+[Start the first five minutes →](/getting-started/) · [Loom as infrastructure →](/guides/loom-as-infrastructure/) · [When to use something else →](/compare/)
 
 ---
 
@@ -38,6 +40,21 @@ to see why removing one project barely moves the needle while removing both
 unlocks the shared `2.4 GiB` toolchain.
 
 <SharedStorageStudy />
+
+---
+
+## Under the hood: Loom as infrastructure
+
+Everyday commands sit on top of four simple primitives: canonical per-directory
+`TreeDigest` hashes, FastCDC chunks decoupled from identity, ordinary
+independently writable checkouts, and three-tier root retention.
+
+Once you see how those four pieces fit together, Loom doubles as local
+infrastructure for cold agent worktrees, immutable recording or dataset takes
+with cheap editable forks, disposable bug-repro fixtures, and cross-platform
+archive checks.
+
+[Read Loom as Infrastructure (with Study 2: CoW vs. copy vs. hardlinks) →](/guides/loom-as-infrastructure/)
 
 ---
 

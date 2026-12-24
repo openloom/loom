@@ -14,6 +14,7 @@
   --loom-seg-cache: #64748b;
   --loom-seg-eligible: #f59e0b;
   --loom-seg-kept: #10b981;
+  --loom-seg-danger: #ef4444;
 }
 
 :root[data-theme="light"] {
@@ -24,6 +25,37 @@
   --loom-seg-cache: #64748b;
   --loom-seg-eligible: #d97706;
   --loom-seg-kept: #059669;
+  --loom-seg-danger: #dc2626;
+}
+
+/* Baseline 2026 typographic polish: balanced headings, pretty prose wrapping
+   (preventing orphan words), and unbroken short inline code tokens. */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4,
+.content-panel h1,
+.loom-study-title {
+  text-wrap: balance;
+}
+
+.sl-markdown-content p,
+.sl-markdown-content li,
+.sl-markdown-content td,
+.sl-markdown-content blockquote,
+.loom-summary-prose,
+.loom-caveat {
+  text-wrap: pretty;
+}
+
+.sl-markdown-content :not(pre) > code {
+  white-space: nowrap;
+}
+
+/* Allow deliberately long digests or command signatures in tables to wrap cleanly. */
+.sl-markdown-content table :not(pre) > code {
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .loom-table-wrap {
@@ -82,11 +114,13 @@
 
 .loom-measure-label-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
+  gap: 0.25rem 1rem;
   font-size: 0.82rem;
   color: var(--loom-muted);
-  margin-bottom: 0.4rem;
+  margin-bottom: 0.45rem;
 }
 
 .loom-measure-bar {
@@ -321,4 +355,253 @@
 
 .loom-hidden {
   display: none !important;
+}
+
+/* Study 2: Independent files & physical extents */
+.loom-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1.25rem;
+  margin-bottom: 1.1rem;
+  font-size: 0.82rem;
+}
+
+.loom-control-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+}
+
+.loom-control-label {
+  color: var(--loom-muted);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+.loom-seg-btn {
+  appearance: none;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 0.2rem 0;
+  font: inherit;
+  font-size: 0.84rem;
+  color: var(--loom-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.loom-seg-btn[aria-pressed="true"] {
+  color: var(--loom-ink);
+  border-bottom-color: var(--loom-seg-project);
+  font-weight: 600;
+}
+
+.loom-seg-btn[data-danger="true"][aria-pressed="true"] {
+  border-bottom-color: var(--loom-seg-danger);
+}
+
+.loom-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.1rem;
+  padding: 0.6rem 0;
+  margin-bottom: 1rem;
+  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 60%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--loom-hairline) 60%, transparent);
+  font-size: 0.84rem;
+}
+
+.loom-action-btn {
+  appearance: none;
+  background: var(--loom-surface);
+  border: 1px solid var(--loom-hairline);
+  border-radius: 3px;
+  padding: 0.3rem 0.65rem;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--loom-ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.loom-action-btn:hover {
+  border-color: var(--loom-seg-project);
+}
+
+.loom-action-btn[aria-pressed="true"] {
+  border-color: var(--loom-seg-eligible);
+  background: color-mix(in srgb, var(--loom-seg-eligible) 16%, transparent);
+}
+
+.loom-lanes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin-bottom: 1.1rem;
+}
+
+@media (max-width: 640px) {
+  .loom-lanes {
+    grid-template-columns: 1fr;
+    gap: 0.9rem;
+  }
+}
+
+.loom-lane {
+  padding-top: 0.5rem;
+  border-top: 2px solid var(--loom-hairline);
+}
+
+.loom-lane[data-status="clean"] {
+  border-top-color: var(--loom-seg-project);
+}
+
+.loom-lane[data-status="private"] {
+  border-top-color: var(--loom-seg-eligible);
+}
+
+.loom-lane[data-status="corrupted"] {
+  border-top-color: var(--loom-seg-danger);
+}
+
+.loom-lane-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.loom-lane-name {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.loom-lane-tag {
+  font-family: var(--sl-font-mono);
+  font-size: 0.74rem;
+  color: var(--loom-muted);
+  white-space: nowrap;
+}
+
+.loom-lane-tag.is-danger {
+  color: var(--loom-seg-danger);
+  font-weight: 600;
+}
+
+.loom-lane-tag.is-changed {
+  color: var(--loom-seg-eligible);
+  font-weight: 600;
+}
+
+.loom-lane-path {
+  font-family: var(--sl-font-mono);
+  font-size: 0.76rem;
+  color: var(--loom-muted);
+  margin-bottom: 0.45rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.loom-lane-content {
+  font-family: var(--sl-font-mono);
+  font-size: 0.8rem;
+  padding: 0.45rem 0.6rem;
+  background: var(--loom-surface);
+  margin-bottom: 0.45rem;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+
+.loom-lane-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.76rem;
+  color: var(--loom-muted);
+  font-family: var(--sl-font-mono);
+}
+
+.loom-extents {
+  padding-top: 0.85rem;
+  border-top: 1px solid color-mix(in srgb, var(--loom-hairline) 65%, transparent);
+}
+
+.loom-extents-head {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--loom-muted);
+  margin-bottom: 0.55rem;
+}
+
+.loom-extent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.loom-extent-row {
+  display: grid;
+  grid-template-columns: 7.5rem 1fr auto;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.8rem;
+}
+
+@media (max-width: 640px) {
+  .loom-extent-row {
+    grid-template-columns: 1fr;
+    gap: 0.2rem;
+  }
+}
+
+.loom-extent-id {
+  font-family: var(--sl-font-mono);
+  font-size: 0.76rem;
+  color: var(--loom-muted);
+  white-space: nowrap;
+}
+
+.loom-extent-blocks {
+  display: flex;
+  gap: 2px;
+  height: 16px;
+}
+
+.loom-extent-block {
+  flex: 1 1 0;
+  border-radius: 2px;
+  background: var(--loom-seg-project);
+  opacity: 0.85;
+}
+
+.loom-extent-block[data-kind="private"] {
+  background: var(--loom-seg-eligible);
+  opacity: 0.95;
+}
+
+.loom-extent-block[data-kind="corrupted"] {
+  background: var(--loom-seg-danger);
+  opacity: 0.95;
+}
+
+.loom-extent-owners {
+  font-size: 0.78rem;
+  color: var(--loom-muted);
+  white-space: nowrap;
+}
+
+.loom-extent-owners.is-danger {
+  color: var(--loom-seg-danger);
+  font-weight: 600;
 }

@@ -23,6 +23,7 @@ export default defineConfig({
           items: [
             { label: "Overview", link: "/" },
             { label: "First Five Minutes", link: "/getting-started/" },
+            { label: "Loom as Infrastructure", link: "/guides/loom-as-infrastructure/" },
             { label: "When to Use Something Else", link: "/compare/" },
           ],
         },
