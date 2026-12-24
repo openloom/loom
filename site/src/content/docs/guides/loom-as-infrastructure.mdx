@@ -3,7 +3,10 @@ title: Loom as Infrastructure
 description: The four small primitives underneath Loom, and the developer tools and workflows that become straightforward once you have them.
 ---
 
+import ObjectModelDiagram from '../../../components/ObjectModelDiagram.astro';
+import FastCdcDiagram from '../../../components/FastCdcDiagram.astro';
 import IndependenceStudy from '../../../components/IndependenceStudy.astro';
+import RetentionGraphDiagram from '../../../components/RetentionGraphDiagram.astro';
 
 Most people meet Loom through one concrete problem: giving multiple Git
 worktrees their own copies of a large compiler SDK or test corpus.
@@ -29,6 +32,8 @@ That means the exact same SDK or test corpus produces the exact same
 tools or two machines can verify they are looking at identical filesystem
 inputs with one 64-character hash.
 
+<ObjectModelDiagram />
+
 ### 2. Content-defined chunks decoupled from logical identity
 
 Files larger than `128 KiB` are split with FastCDC (`128 / 512 / 2048 KiB`),
@@ -39,6 +44,8 @@ Insert 2 KiB in the middle of a 24 MiB binary and the new version still reuses
 around 95% of its chunks in `~/.loom/store` — without changing how directories
 are addressed, and without invalidating `loom.lock` if Loom later adds a better
 chunker.
+
+<FastCdcDiagram />
 
 ### 3. Ordinary, independently writable files on checkout
 
@@ -66,6 +73,8 @@ pool, governed by three explicit root tiers:
 - **Tier 3 (Budgeted cache):** Everything else expires automatically under a
   default `20 GiB` budget, evicting re-downloadable recipes before local
   snapshots.
+
+<RetentionGraphDiagram />
 
 Any tool built on Loom inherits cross-project deduplication and bounded disk
 cleanup automatically.

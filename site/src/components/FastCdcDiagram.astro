@@ -1,0 +1,195 @@
+---
+/**
+ * Figure 2: Interactive FastCDC vs. Fixed-Size chunking diagram.
+ * Lets the reader drag a +2 KiB insertion point across a 24 MiB binary and
+ * watch fixed-size boundaries cascade while FastCDC resynchronizes after 1–2 cuts.
+ */
+const figId = `loom-cdc-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<figure class="loom-figure not-content" id={figId} aria-labelledby={`${figId}-cap`}>
+  <div class="loom-figure-head">
+    <span class="loom-figure-title">What happens when +2 KiB is inserted into a 24 MiB binary?</span>
+    <label class="loom-slider-label">
+      <span>Insert at <strong data-offset-label>8.0 MiB</strong></span>
+      <input
+        type="range"
+        min="0"
+        max="10"
+        step="1"
+        value="3"
+        data-offset-slider
+        aria-label="Insertion offset inside 24 MiB binary"
+      />
+    </label>
+  </div>
+
+  <svg
+    class="loom-svg"
+    viewBox="0 0 920 318"
+    role="img"
+    aria-label="Comparison of fixed-size chunking versus content-defined FastCDC chunking after inserting 2 KiB into a 24 MiB binary"
+    data-cdc-svg
+  ></svg>
+
+  <figcaption id={`${figId}-cap`}>
+    Drag the insertion point to move the patch inside the binary. Fixed-size chunks shift every
+    downstream boundary, forcing all remaining chunks to be stored again. Content-defined FastCDC
+    re-finds the same rolling-hash cut point one chunk later — matching Loom's measured benchmark
+    (<code>1.30 MiB</code> incremental delta vs. <code>24.00 MiB</code> whole-file on a shifted
+    24 MiB binary).
+  </figcaption>
+</figure>
+
+<script define:vars={{ figId }}>
+  (() => {
+    const root = document.getElementById(figId);
+    if (!root) return;
+    const svg = root.querySelector("[data-cdc-svg]");
+    const slider = root.querySelector("[data-offset-slider]");
+    const label = root.querySelector("[data-offset-label]");
+
+    // 12 visual segments representing a 24 MiB binary (avg 2 MiB per visual bar unit for legibility,
+    // scaled directly to Loom's 24 MiB benchmark).
+    const FIXED_W = Array(12).fill(68); // 12 * 68 = 816 px
+    const CDC_W = [54, 78, 62, 74, 58, 86, 60, 72, 66, 80, 56, 70]; // sum = 816 px
+    const START_X = 86;
+    const GAP = 3;
+
+    function cumOffsets(widths) {
+      const out = [];
+      let x = START_X;
+      for (const w of widths) {
+        out.push({ x, w });
+        x += w;
+      }
+      return out;
+    }
+
+    const fixedSegs = cumOffsets(FIXED_W);
+    const cdcSegs = cumOffsets(CDC_W);
+
+    function render(idx) {
+      const insertMiB = ((idx + 0.5) * 2).toFixed(1);
+      label.textContent = `${insertMiB} MiB`;
+
+      const fixedChangedCount = 12 - idx;
+      const fixedNewMiB = (fixedChangedCount * 2).toFixed(1);
+      const cdcChangedSet = new Set([idx, Math.min(idx + 1, 11)]);
+      const cdcNewMiB = (cdcChangedSet.size * 0.65).toFixed(2);
+      const cdcReusePct = Math.round(((24 - Number(cdcNewMiB)) / 24) * 100);
+
+      const parts = [];
+
+      // Section A: Fixed-size chunking
+      parts.push(`<text x="16" y="22" class="loom-svg-kicker">FIXED-SIZE CHUNKS</text>`);
+      parts.push(
+        `<text x="902" y="22" text-anchor="end" class="loom-svg-danger-label">${fixedNewMiB} MiB new stored · every chunk after patch shifts</text>`,
+      );
+      parts.push(`<text x="16" y="54" class="loom-svg-muted">v1</text>`);
+      parts.push(`<text x="16" y="106" class="loom-svg-muted">v2</text>`);
+
+      // v1 fixed bars
+      fixedSegs.forEach((s, i) => {
+        const reused = i < idx;
+        parts.push(
+          `<rect x="${s.x}" y="38" width="${s.w - GAP}" height="22" rx="2.5" class="${reused ? "loom-cdc-reused" : "loom-cdc-base"}" />`,
+        );
+      });
+
+      // insertion marker on fixed
+      const fx = fixedSegs[idx].x + 12;
+      parts.push(
+        `<line x1="${fx}" y1="62" x2="${fx}" y2="88" class="loom-svg-edge-warn" />`,
+      );
+      parts.push(
+        `<text x="${fx + 6}" y="79" class="loom-svg-warn-small">+2 KiB</text>`,
+      );
+
+      // v2 fixed bars + reuse ticks
+      fixedSegs.forEach((s, i) => {
+        const reused = i < idx;
+        const shift = reused ? 0 : 7;
+        const x = s.x + shift;
+        const maxRight = START_X + 816 - GAP;
+        const w = Math.max(16, Math.min(s.w - GAP, maxRight - x));
+        if (reused) {
+          parts.push(
+            `<line x1="${s.x + (s.w - GAP) / 2}" y1="60" x2="${s.x + (s.w - GAP) / 2}" y2="90" class="loom-cdc-link" />`,
+          );
+        }
+        parts.push(
+          `<rect x="${x}" y="90" width="${w}" height="22" rx="2.5" class="${reused ? "loom-cdc-reused" : "loom-cdc-changed-bad"}" />`,
+        );
+      });
+
+      // Hairline divider between Fixed and FastCDC
+      parts.push(`<line x1="16" y1="142" x2="902" y2="142" class="loom-svg-rule" />`);
+
+      // Section B: Content-defined FastCDC
+      parts.push(`<text x="16" y="172" class="loom-svg-kicker-accent">FASTCDC CONTENT-DEFINED CHUNKS (LOOM PROFILE 1)</text>`);
+      parts.push(
+        `<text x="902" y="172" text-anchor="end" class="loom-svg-accent-label">${cdcNewMiB} MiB new stored · ~${cdcReusePct}% chunks reused</text>`,
+      );
+      parts.push(`<text x="16" y="204" class="loom-svg-muted">v1</text>`);
+      parts.push(`<text x="16" y="256" class="loom-svg-muted">v2</text>`);
+
+      // v1 FastCDC bars
+      cdcSegs.forEach((s, i) => {
+        const changed = cdcChangedSet.has(i);
+        parts.push(
+          `<rect x="${s.x}" y="188" width="${s.w - GAP}" height="22" rx="2.5" class="${changed ? "loom-cdc-base" : "loom-cdc-reused"}" />`,
+        );
+      });
+
+      // insertion marker on FastCDC
+      const cx = cdcSegs[idx].x + 12;
+      parts.push(
+        `<line x1="${cx}" y1="212" x2="${cx}" y2="238" class="loom-svg-edge-warn" />`,
+      );
+      parts.push(
+        `<text x="${cx + 6}" y="229" class="loom-svg-warn-small">+2 KiB</text>`,
+      );
+
+      // resync callout at next surviving boundary
+      const resyncIdx = idx + 2;
+      if (resyncIdx < cdcSegs.length) {
+        const rx = cdcSegs[resyncIdx].x;
+        parts.push(
+          `<line x1="${rx - 1.5}" y1="184" x2="${rx - 1.5}" y2="270" class="loom-svg-edge-accent" stroke-dasharray="3 3" />`,
+        );
+        const anchor = rx > 760 ? "end" : "start";
+        const tx = rx > 760 ? rx - 8 : rx + 6;
+        parts.push(
+          `<text x="${tx}" y="288" text-anchor="${anchor}" class="loom-svg-accent-small">rolling hash resynchronizes here</text>`,
+        );
+      }
+
+      // v2 FastCDC bars + reuse ticks
+      cdcSegs.forEach((s, i) => {
+        const changed = cdcChangedSet.has(i);
+        if (!changed) {
+          parts.push(
+            `<line x1="${s.x + (s.w - GAP) / 2}" y1="210" x2="${s.x + (s.w - GAP) / 2}" y2="240" class="loom-cdc-link" />`,
+          );
+        }
+        parts.push(
+          `<rect x="${s.x}" y="240" width="${s.w - GAP}" height="22" rx="2.5" class="${changed ? "loom-cdc-changed-local" : "loom-cdc-reused"}" />`,
+        );
+      });
+
+      // Legend footer inside SVG
+      parts.push(`<rect x="86" y="302" width="11" height="11" rx="2" class="loom-cdc-reused" />`);
+      parts.push(`<text x="103" y="311" class="loom-svg-muted">Reused chunk (identical digest)</text>`);
+      parts.push(`<rect x="308" y="302" width="11" height="11" rx="2" class="loom-cdc-changed-local" />`);
+      parts.push(`<text x="325" y="311" class="loom-svg-muted">Locally changed chunk (FastCDC)</text>`);
+      parts.push(`<rect x="546" y="302" width="11" height="11" rx="2" class="loom-cdc-changed-bad" />`);
+      parts.push(`<text x="563" y="311" class="loom-svg-muted">Cascaded shifted chunk (fixed size)</text>`);
+
+      svg.innerHTML = parts.join("");
+    }
+
+    slider.addEventListener("input", () => render(Number(slider.value)));
+    render(Number(slider.value));
+  })();
+</script>

@@ -605,3 +605,281 @@
   color: var(--loom-seg-danger);
   font-weight: 600;
 }
+
+/* Presentation-grade inline SVG figures (Typebook / Axiomatic editorial grammar) */
+.loom-figure {
+  margin: 1.75rem 0 2.25rem;
+  padding: 1.25rem 0 1rem;
+  border-top: 1px solid var(--loom-hairline);
+  border-bottom: 1px solid var(--loom-hairline);
+}
+
+.loom-figure-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1.25rem;
+  margin-bottom: 0.9rem;
+}
+
+.loom-figure-title {
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--loom-ink);
+}
+
+.loom-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.82rem;
+  color: var(--loom-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.loom-slider-label strong {
+  color: var(--loom-ink);
+  font-weight: 600;
+  min-width: 4.2rem;
+  display: inline-block;
+}
+
+.loom-slider-label input[type="range"] {
+  width: 140px;
+  accent-color: var(--loom-seg-project);
+  cursor: pointer;
+}
+
+.loom-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
+}
+
+.loom-figure figcaption {
+  margin-top: 0.85rem;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--loom-muted);
+  text-wrap: pretty;
+}
+
+.loom-figure figcaption code {
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+
+.loom-svg-kicker,
+.loom-svg-kicker text {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  fill: var(--loom-muted);
+}
+
+.loom-svg-kicker-accent {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  fill: var(--loom-seg-project);
+}
+
+.loom-svg-subkicker,
+.loom-svg-subkicker text {
+  font-size: 11px;
+  fill: var(--loom-muted);
+  opacity: 0.85;
+}
+
+.loom-svg-rule,
+.loom-svg-rule path {
+  stroke: var(--loom-hairline);
+  stroke-width: 1;
+  fill: none;
+}
+
+.loom-svg-boundary {
+  stroke: var(--loom-hairline);
+  stroke-width: 1.2;
+}
+
+.loom-svg-boundary-label {
+  font-size: 11px;
+  fill: var(--loom-muted);
+  font-style: italic;
+}
+
+.loom-svg-node-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  fill: var(--loom-ink);
+}
+
+.loom-svg-kind {
+  font-family: var(--sl-font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  fill: var(--loom-muted);
+}
+
+.loom-svg-mono {
+  font-family: var(--sl-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  fill: var(--loom-ink);
+}
+
+.loom-svg-mono-strong {
+  font-family: var(--sl-font-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  font-weight: 600;
+  fill: var(--loom-ink);
+}
+
+.loom-svg-hash {
+  font-family: var(--sl-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  fill: var(--loom-seg-project);
+}
+
+.loom-svg-flag {
+  font-family: var(--sl-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--loom-seg-kept);
+}
+
+.loom-svg-muted {
+  font-size: 11.5px;
+  fill: var(--loom-muted);
+}
+
+.loom-svg-tier-pin {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--loom-seg-pin);
+}
+
+.loom-svg-tier-project {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--loom-seg-project);
+}
+
+.loom-svg-tier-cache {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  fill: var(--loom-seg-cache);
+}
+
+.loom-svg-rail-accent {
+  stroke: var(--loom-seg-project);
+  stroke-width: 2;
+}
+
+.loom-svg-rail-pin {
+  stroke: var(--loom-seg-pin);
+  stroke-width: 2;
+}
+
+.loom-svg-rail-cache {
+  stroke: var(--loom-seg-cache);
+  stroke-width: 2;
+}
+
+.loom-svg-edge {
+  stroke: var(--loom-muted);
+  stroke-width: 1.35;
+}
+
+.loom-svg-edge-accent {
+  stroke: var(--loom-seg-project);
+  stroke-width: 1.45;
+}
+
+.loom-svg-edge-pin {
+  stroke: var(--loom-seg-pin);
+  stroke-width: 1.45;
+}
+
+.loom-svg-edge-cache {
+  stroke: var(--loom-seg-cache);
+  stroke-width: 1.35;
+}
+
+.loom-svg-edge-warn {
+  stroke: var(--loom-seg-eligible);
+  stroke-width: 1.6;
+}
+
+.loom-svg-blob-single {
+  fill: color-mix(in srgb, var(--loom-seg-project) 11%, transparent);
+  stroke: color-mix(in srgb, var(--loom-seg-project) 45%, transparent);
+  stroke-width: 1;
+}
+
+.loom-svg-blob-multi {
+  fill: color-mix(in srgb, var(--loom-seg-pin) 11%, transparent);
+  stroke: color-mix(in srgb, var(--loom-seg-pin) 45%, transparent);
+  stroke-width: 1;
+}
+
+.loom-svg-blob-evictable {
+  fill: color-mix(in srgb, var(--loom-seg-eligible) 10%, transparent);
+  stroke: color-mix(in srgb, var(--loom-seg-eligible) 55%, transparent);
+  stroke-width: 1;
+}
+
+.loom-cdc-reused {
+  fill: var(--loom-seg-project);
+  opacity: 0.82;
+}
+
+.loom-cdc-base {
+  fill: var(--loom-seg-cache);
+  opacity: 0.35;
+}
+
+.loom-cdc-changed-local {
+  fill: var(--loom-seg-eligible);
+  opacity: 0.95;
+}
+
+.loom-cdc-changed-bad {
+  fill: var(--loom-seg-danger);
+  opacity: 0.85;
+}
+
+.loom-cdc-link {
+  stroke: var(--loom-seg-project);
+  stroke-width: 1;
+  opacity: 0.38;
+}
+
+.loom-svg-accent-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  fill: var(--loom-seg-project);
+}
+
+.loom-svg-danger-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  fill: var(--loom-seg-danger);
+}
+
+.loom-svg-accent-small {
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--loom-seg-project);
+}
+
+.loom-svg-warn-small {
+  font-size: 11px;
+  font-weight: 600;
+  fill: var(--loom-seg-eligible);
+}
