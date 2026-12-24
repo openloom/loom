@@ -1270,15 +1270,27 @@ fn stream_chunks_to_file(
 
     for chunk in &map.chunks {
         let mut reader = blob_store.open_read(chunk.chunk_digest)?;
+        let mut chunk_hasher = blake3::Hasher::new();
         let mut chunk_read: u64 = 0;
         loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    chunk_hasher.update(&buf[..n]);
+                    whole_hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n])?;
+                    chunk_read += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    let actual = ChunkDigest(*chunk_hasher.finalize().as_bytes());
+                    return Err(LoomError::DigestMismatch {
+                        kind: "chunk",
+                        expected: chunk.chunk_digest.to_canonical(),
+                        actual: actual.to_canonical(),
+                    });
+                }
+                Err(e) => return Err(LoomError::Io(e)),
             }
-            whole_hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-            chunk_read += n as u64;
         }
         if chunk_read != u64::from(chunk.length) {
             return Err(LoomError::Wire(format!(
