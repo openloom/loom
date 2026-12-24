@@ -27,8 +27,8 @@ use crate::sync::run_startup_recovery_if_needed;
 use crate::wire::{
     ChunkDigest, ChunkMap, FileDigest, KIND_CHUNK_MAP, KIND_TREE, MAX_TREE_DEPTH, MapDigest,
     ParsedRef, RefTarget, ResolvedSymlinkTarget, SnapshotId, Tree, TreeDigest, TreeEntry,
-    TreeEntryKind, check_directory_portability, mode_is_executable, parse_ref,
-    resolve_symlink_in_tree, validate_identifier, validate_tier_a_name, validate_tree_symlinks,
+    TreeEntryKind, check_directory_portability, parse_ref, resolve_symlink_in_tree,
+    validate_identifier, validate_tier_a_name, validate_tree_symlinks,
     validate_wire_symlink_target,
 };
 
@@ -1685,7 +1685,7 @@ pub(crate) fn unix_executable_flag(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        mode_is_executable(meta.mode())
+        crate::wire::mode_is_executable(meta.mode())
     }
     #[cfg(not(unix))]
     {
