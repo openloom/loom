@@ -37,7 +37,7 @@ jobs:
         run: |
           $vhdx = "C:\loom-refs.vhdx"
           $script = @"
-          create vdisk file="$vhdx" maximum=256 type=expandable
+          create vdisk file="$vhdx" maximum=2048 type=expandable
           select vdisk file="$vhdx"
           attach vdisk
           create partition primary
@@ -45,7 +45,9 @@ jobs:
           assign letter=R
           "@
           $script | diskpart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           fsutil fsinfo volumeinfo R:\
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LOOM_REFS_TEST_DIR = "R:\loom-refs-test"
           cargo test --test vertical_slice refs_cow_block_cloning_isolation_when_env_set -- --exact --nocapture
 
