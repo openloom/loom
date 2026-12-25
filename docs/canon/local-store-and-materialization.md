@@ -121,10 +121,14 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
   and every `snapshots/*.meta` export.
 
 ## Platform Validation Notes
-Verified on macOS APFS NVMe and Linux x86_64 XFS (including `renameat2(RENAME_EXCHANGE)`,
-`FICLONE` CoW reflinks, `llistxattr` three-class rules, and `FS_IOC_GETFLAGS`).
-Windows 11 NTFS API primitives (`reflink-copy` fallback error codes `1`/`50`,
-128-bit `FileIdInfo`, `FindFirstStreamW`, `MoveFileExW`, `FILE_ATTRIBUTE_READONLY`
-cleanup, Developer Mode symlinks) have been probed directly, and CI runs the
-full test suite on Linux, macOS, and Windows; direct Windows 11 Dev Drive
-(ReFS) block-cloning verification remains tracked before Stage 4 stabilization.
+Verified end-to-end across all three Tier-1 platforms:
+- **macOS APFS NVMe:** `clonefile` CoW reflinks, `renamex_np(RENAME_SWAP)`,
+  `F_FULLFSYNC` barriers, `st_flags` checks, and `listxattr` three-class rules.
+- **Linux x86_64 XFS & ext4:** `FICLONE` CoW reflinks (and verified copy
+  fallback on ext4), `renameat2(RENAME_EXCHANGE)`, `llistxattr` three-class
+  rules, and `FS_IOC_GETFLAGS`.
+- **Windows Server 2025 NTFS & ReFS (in CI):** verified copy fallback on NTFS,
+  real ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` on a 4 KiB-cluster
+  mounted ReFS VHDX with `FILE_ATTRIBUTE_READONLY` cleared on checkout),
+  CoW write isolation, 128-bit `FileIdInfo`, `FindFirstStreamW`, `MoveFileExW`,
+  and in-place `loom sync` on ReFS.

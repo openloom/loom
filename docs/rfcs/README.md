@@ -34,9 +34,8 @@ while finishing Stage 3 stabilization of MAP (`0001`–`0004`):
      --interactive` (`-i`), and `SCHEMA_USER_VERSION = 2` (`pins.reason` +
      `lockfile_roots` unmounted-volume protection + selective `.meta` v2).
 3. **Stabilize MAP (`0001`–`0004`, `available -> recommended`):**
-   - Finish direct Windows 11 Dev Drive (ReFS) block-cloning verification
-     (NTFS + Win32 `FileIdInfo`, `FindFirstStreamW`, and `MoveFileExW` are
-     already verified in CI).
+   - Cross-OS verification complete in CI across macOS APFS, Linux ext4/XFS,
+     Windows NTFS, and Windows Server 2025 ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
    - Observe a multi-week stateful local store across upgrades, worktrees, and
      real SDK/fixture reuse (and evaluate `SmallBlobsStore` durability policy).
 
