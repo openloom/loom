@@ -52,8 +52,12 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
 
 - **Engine:** `rusqlite` (`bundled`), `PRAGMA journal_mode = WAL`,
   `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, macOS
-  `PRAGMA fullfsync = ON`, schema version tracked via `PRAGMA user_version = 1`.
-  Read-only stores open with percent-escaped `file:<path>?immutable=1`.
+  `PRAGMA fullfsync = ON`, schema version tracked via `PRAGMA user_version = 2`
+  (with additive `1 -> 2` migration on writable open and zero-mutation v1/v2
+  read-only compatibility). Read-only inspection opens through
+  `open_store_readonly` (`SQLITE_OPEN_READ_ONLY` first, falling back to
+  percent-escaped `file:<path>?immutable=1` — handling Windows `\\?\UNC\` —
+  only when no non-empty `-wal` file is present).
 - **Tables (`src/catalog.rs`):**
   - `objects(kind, digest, bytes)` — authoritative canonical RFC 0001 `Tree`
     (`kind = 1`) and `ChunkMap` (`kind = 2`) bytes.
@@ -66,10 +70,12 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
     ('local_ingest', 'local_sync', 'remote_recipe')`) with exact 1-to-1
     `map_digest` pinning for every non-empty file.
   - `pins(pin_id, snapshot_id, name UNIQUE NULLABLE, state IN ('reserved',
-    'active'), op_uuid, pinned_at)` — Tier 1 explicit pins and sync
-    reservations.
-  - `lockfile_roots`, `usage` — Tier 2 weak `loom.lock` pointers (referencing a
-    concrete `snapshot_id`) and Tier 3 GDSF telemetry.
+    'active'), op_uuid, pinned_at, reason)` — Tier 1 explicit pins (with
+    optional human reason) and sync reservations.
+  - `lockfile_roots(..., volume_root)` and `usage` — Tier 2 weak `loom.lock`
+    pointers (referencing a concrete `snapshot_id` plus optional external
+    volume root for unmounted-drive protection) and Tier 3 GDSF / advisory
+    `last_used_at` telemetry.
 - **Locking protocol:** Standard library `File::lock_shared` / `File::lock` on
   `lock`. Readers inspect `journal/` under `LOCK_SH` first and **never**
   upgrade `LOCK_SH -> LOCK_EX` in place; they drop `LOCK_SH`, acquire `LOCK_EX`,
@@ -77,8 +83,12 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
 
 ## Disaster Recovery (`snapshots/<id>.meta` & `loom catalog rebuild`)
 
-- **Strict write order:** `chunks -> snapshots/<id>.meta (LMTA v1 + trailing
-  BLAKE3 checksum) -> optional .loom-journal -> catalog.sqlite` last.
+- **Strict write order:** `chunks -> snapshots/<id>.meta (LMTA v1/v2 + trailing
+  BLAKE3 checksum) -> optional .loom-journal -> catalog.sqlite` last. `.meta`
+  uses selective version encoding: `META_VERSION_V1` when no pin on the
+  snapshot carries a reason, and `META_VERSION_V2` when any pin carries a
+  `reason`, preserving backward readability while round-tripping pin reasons
+  across `loom catalog rebuild`.
 - **Multi-pin `loom unpin`:** When other pins remain on a snapshot, `.meta` is
   atomically rewritten *before* deleting the SQLite `pins` row so unpinned tags
   never resurrect; when removing the last pin, SQLite deletes first and `.meta`
@@ -92,9 +102,10 @@ Resolved via `--store <PATH>`, then `LOOM_STORE`, then `~/.loom/store/v1/`:
 
 ## Materialization & Verification
 
-- **`loom ingest <dir> [--name <tag>]`:** Rejects sources overlapping the store,
-  walks no-follow, chunks in parallel with `rayon`, validates symlink chains,
-  and runs opportunistic auto-GC under the held `LOCK_EX`.
+- **`loom ingest <dir> [--name <tag>] [--reason <text>]`:** Rejects sources
+  overlapping the store, walks no-follow, chunks in parallel with `rayon`,
+  validates symlink chains, and runs opportunistic auto-GC under the held
+  `LOCK_EX`. (`--reason` requires `--name`.)
 - **`loom checkout [--manifest] [--offline] [--frozen] [--verify] <ref>[:<subpath>] <target>`:**
   Resolves pins, digests, snapshots, and `loom.lock` artifacts (refusing
   ambiguous bare names that match both a local pin and a different `loom.lock`

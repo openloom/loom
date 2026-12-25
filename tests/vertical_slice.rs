@@ -1134,3 +1134,76 @@ fn per_0004_non_creating_reads_preview_safety_and_warnings() {
         "expected typed UnreadableJournal warning, got {warnings:?}"
     );
 }
+
+#[test]
+fn refs_cow_block_cloning_isolation_when_env_set() {
+    let Ok(base) = std::env::var("LOOM_REFS_TEST_DIR") else {
+        // Opt-in test executed on a mounted Windows ReFS volume (e.g. Dev Drive or CI VHDX).
+        return;
+    };
+    let root = std::path::PathBuf::from(base);
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let paths = StorePaths::from_root(root.join("store"));
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // Cluster-aligned single-chunk files (4 KiB and 64 KiB <= 128 KiB single-chunk threshold)
+    // so ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` clones physical extents directly.
+    let small_orig = vec![0x41u8; 4 * 1024];
+    let medium_orig = vec![0x42u8; 64 * 1024];
+    fs::write(src.join("small.bin"), &small_orig).unwrap();
+    fs::write(src.join("medium.bin"), &medium_orig).unwrap();
+
+    ingest_directory(&paths, &src, Some("refs-base")).unwrap();
+
+    let out_a = root.join("attempt-a");
+    let out_b = root.join("attempt-b");
+    let rep_a = checkout(&paths, "pin:refs-base", &out_a, CheckoutOptions::default()).unwrap();
+    let rep_b = checkout(&paths, "pin:refs-base", &out_b, CheckoutOptions::default()).unwrap();
+
+    eprintln!(
+        "[ReFS probe] attempt-a: cloned={} ({} B), copied={} ({} B); attempt-b: cloned={} ({} B)",
+        rep_a.cloned_files,
+        rep_a.cloned_bytes,
+        rep_a.copied_files,
+        rep_a.copied_bytes,
+        rep_b.cloned_files,
+        rep_b.cloned_bytes
+    );
+
+    assert_eq!(
+        rep_a.cloned_files, 2,
+        "expected both single-chunk files to CoW-clone on ReFS (got copied={})",
+        rep_a.copied_files
+    );
+    assert_eq!(rep_a.copied_files, 0);
+    assert_eq!(rep_b.cloned_files, 2);
+    assert_eq!(rep_b.copied_files, 0);
+
+    // Mutate attempt-a in place and prove attempt-b AND the store remain completely intact!
+    let mut mutated = medium_orig.clone();
+    mutated[0] = 0xFF;
+    mutated[65535] = 0xEE;
+    fs::write(out_a.join("medium.bin"), &mutated).unwrap();
+    assert_eq!(fs::read(out_b.join("medium.bin")).unwrap(), medium_orig);
+    verify_store(&paths).unwrap();
+
+    // Exercise in-place `loom sync` on ReFS as well (FileIdInfo + MoveFileExW + ReFS clone).
+    let sync_rep = sync_directory(
+        &paths,
+        &out_a,
+        SyncOptions {
+            name: Some("refs-synced".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sync_rep.checkout.cloned_files, 2);
+    assert_eq!(sync_rep.checkout.copied_files, 0);
+    assert_eq!(fs::read(out_a.join("medium.bin")).unwrap(), mutated);
+    verify_store(&paths).unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+}

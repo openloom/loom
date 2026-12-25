@@ -27,9 +27,15 @@ in `docs/per/`.
 - **[Declarative Recipes, Archive Adapters, and Retention GC](recipes-and-retention.md)** —
   `loom.toml` / `loom.lock` (including Bundler/Cargo-style `platforms` checks),
   decoupled HTTPS/local/raw/TAR/ZIP acquisition & trust boundaries, `loom lock`
-  / `loom fetch`, `loom status` / `loom cache` disk-cost transparency, and
-  three-tier GDSF GC + opportunistic auto-GC (distilled from
+  / `loom fetch`, and three-tier GDSF GC + opportunistic auto-GC (distilled from
   [RFC 0004](../rfcs/0004-declarative-recipes-and-retention.md)).
+- **[Read-Only Inspection, Structured Reports, and Workspace Disk Accounting](inspection-and-accounting.md)** —
+  Non-creating `StoreOpenState` / `open_store_readonly`, `Observation<T>`,
+  `WarningCollector`, upward workspace discovery (stopping at `.git`), versioned
+  `--json` (`schema_version = 1`), four-value CLI exit codes, `RetentionAnalysis`
+  set-theoretic accounting, incidence matrix, and `loom gc` "what-if" previews
+  (distilled from [RFC 0005](../rfcs/0005-read-only-inspection-and-reports.md)
+  and [RFC 0006](../rfcs/0006-workspace-disk-accounting-and-cleanup-previews.md)).
 
 ## Product Constitution
 

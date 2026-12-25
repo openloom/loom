@@ -28,7 +28,7 @@ printf 'changed\n' > attempt-a/sample.txt
 cat attempt-a/sample.txt   # changed
 cat attempt-b/sample.txt   # original
 loom verify
-loom status
+loom status --all
 ```
 
 `attempt-a` and `attempt-b` are ordinary directories. On APFS (macOS), XFS/btrfs

@@ -36,15 +36,39 @@ default cache budget `20 GiB`):
 
 ## Preview before deleting anything
 
+`loom status` defaults to the enclosing workspace (showing manifest-to-lockfile
+drift and your project's exact five-quantity chunk breakdown without listing
+unrelated repositories). Pass `--all` for the full store view and disjoint
+shared chunk-set matrix, or use `loom gc` and `loom unpin` dry-run previews to
+test combinations before deleting anything:
+
 ```sh
-# Inspect pins, workspaces (including any unreadable lockfiles), and cache
+# Inspect the current workspace (works from any subdirectory inside the repo)
 loom status
 
-# Preview what garbage collection would remove without touching disk
-loom gc --dry-run
+# Show every pin (with optional --reason notes), workspace, cache entry, and the disjoint overlap matrix
+loom status --all
+
+# Preview unpinning one explicit Tier 1 pin before removing it
+loom unpin release-2.3-sdk --dry-run
+
+# Evaluate dropping two workspaces together (works in human output or --json)
+loom gc --dry-run \
+  --what-if-drop ~/src/compiler-main/loom.lock \
+  --what-if-drop ~/src/compiler-next/loom.lock
+
+# Explore root combinations interactively (strictly read-only; prints copyable commands on Enter)
+loom gc --interactive
 
 # Reclaim all Tier 3 cache while keeping every Tier 1 pin and live Tier 2 lockfile
 loom gc --prune-cache
+```
+
+When you create a Tier 1 pin, you can attach a short note so your future self
+knows why it is pinned:
+
+```sh
+loom pin lock:sdk --name release-2.3-sdk --reason "offline bisect for ticket #4812"
 ```
 
 **One honest filesystem caveat:** deleting a chunk file from `~/.loom/store`

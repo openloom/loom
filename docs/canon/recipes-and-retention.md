@@ -79,6 +79,7 @@ implemented in `src/recipe.rs`, `src/acquire.rs`, and `src/retention.rs`).*
   - `loom fetch [--manifest] [--artifact] [--frozen]` pre-warms the store;
     `--frozen` enforces full-manifest lockfile parity (no missing, drifted, or
     extra stale artifacts).
-  - `loom status` / `loom cache` reports **logical/referenced bytes** and exact
-    **unique/reclaimable bytes** for every Tier 1 pin (and active sync
-    journal), Tier 2 workspace (`loom.lock`), and Tier 3 cached snapshot.
+  - `loom status` / `loom cache` defaults to workspace-scoped accounting when
+    inside a project (walking upward to `.git`) and `store_summary` outside one;
+    `loom status --all` displays the global inventory and disjoint chunk-set
+    incidence matrix (see [Read-Only Inspection and Workspace Disk Accounting](inspection-and-accounting.md)).

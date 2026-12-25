@@ -30,3 +30,31 @@ jobs:
 
       - name: Tests
         run: cargo test --all-targets
+
+      - name: Windows ReFS Block-Cloning Verification
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $vhdx = "C:\loom-refs.vhdx"
+          $script = @"
+          create vdisk file="$vhdx" maximum=256 type=expandable
+          select vdisk file="$vhdx"
+          attach vdisk
+          create partition primary
+          format fs=refs unit=4096 quick label=LoomReFS
+          assign letter=R
+          "@
+          $script | diskpart
+          fsutil fsinfo volumeinfo R:\
+          $env:LOOM_REFS_TEST_DIR = "R:\loom-refs-test"
+          cargo test --test vertical_slice refs_cow_block_cloning_isolation_when_env_set -- --exact --nocapture
+
+      - name: Detach Windows ReFS VHDX
+        if: always() && matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $vhdx = "C:\loom-refs.vhdx"
+          if (Test-Path $vhdx) {
+            "select vdisk file=`"$vhdx`"`ndetach vdisk" | diskpart
+            Remove-Item -Force $vhdx -ErrorAction SilentlyContinue
+          }
