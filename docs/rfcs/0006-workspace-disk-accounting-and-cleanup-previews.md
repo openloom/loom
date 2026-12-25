@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 axioms:
   - explicit-durability-boundaries
   - inspection-preserves-state

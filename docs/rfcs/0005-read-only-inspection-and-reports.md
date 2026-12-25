@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 axioms:
   - inspection-preserves-state
   - shared-legible-truth

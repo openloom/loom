@@ -4,12 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5 | 0 | 2 | 4 | 0 | 0 |
-
-## Accepted (Stage 2)
-
-- [0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)
-- [0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)
+| 5 | 0 | 0 | 6 | 0 | 0 |
 
 ## Available (Stage 3)
 
@@ -17,6 +12,8 @@
 - [0002: Local Chunk Store, Catalog, and Safe Materialization](0002-local-store-and-materialization.md)
 - [0003: In-Place Directory Sync and Crash Recovery](0003-sync-and-crash-recovery.md)
 - [0004: Declarative Recipes, Archive Adapters, and Retention GC](0004-declarative-recipes-and-retention.md)
+- [0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)
+- [0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)
 
 ## Ideas (Stage 0)
 
