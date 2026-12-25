@@ -1762,7 +1762,15 @@ pub(crate) fn apply_checkout_mode(path: &Path, executable: bool) -> io::Result<(
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, executable);
+        let _ = executable;
+        // On Windows ReFS, `reflink_copy::reflink` can preserve `FILE_ATTRIBUTE_READONLY`
+        // from read-only store blobs; clear it so checked-out files are ordinary and writable.
+        let mut perms = fs::metadata(path)?.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
         Ok(())
     }
 }
