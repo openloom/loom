@@ -46,8 +46,8 @@ jobs:
           "@
           $script | diskpart
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          fsutil fsinfo volumeinfo R:\
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Sleep -Seconds 1
+          Get-Volume -DriveLetter R | Format-List DriveLetter, FileSystem, FileSystemLabel, AllocationUnitSize, Size
           $env:LOOM_REFS_TEST_DIR = "R:\loom-refs-test"
           cargo test --test vertical_slice refs_cow_block_cloning_isolation_when_env_set -- --exact --nocapture
 
