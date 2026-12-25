@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 axioms:
   - inspection-preserves-state
   - shared-legible-truth
@@ -12,8 +12,10 @@ axioms:
 This RFC defines Loom's non-creating read path, structured observation and
 warning model, workspace-scoped default visibility, versioned `--json` output
 envelope (`schema_version = 1`), and CLI exit-code contract across read
-commands (`status`, `gc --dry-run`, `recover --dry-run`, `verify`, and future
-`inspect`, `ls`, `diff`, and `doctor`). Every surface built on Loom, whether a
+commands (`status`, `verify`, `gc --dry-run`, `recover --dry-run`, `unpin
+--dry-run`, and future `inspect`, `ls`, `diff`, and `doctor`) as well as the
+matching mutating invocations (`gc`, `recover`, `unpin`) that return the same
+typed report structs (`dry_run: false`). Every surface built on Loom, whether a
 developer at a terminal, a coding agent, an editor extension, or a browser
 explorer, reads from the same typed Rust report structs without creating store
 directories, writing lock or WAL files, triggering recovery, or leaking
@@ -474,8 +476,9 @@ Every inspection command uses `open_store_readonly` rather than hand-rolled
   - `NewerSchemaVersion` / `ReadOnlyUncheckpointedWal`: exit `2`.
 - **`loom verify`**:
   - Requires a `Ready` store to certify integrity.
-  - `Absent` -> `ok: false` with `loom::store::not_found` (exit code settled in
-    Unresolved Questions: default recommendation is exit `1`).
+  - `Absent` -> `ok: false`, exit `1` with `loom::store::not_found` (working
+    default: reserves exit `2` for integrity, policy, or compatibility
+    refusals).
   - `Incomplete*` -> exit `1`; `Incompatible*` -> exit `2`; digest, index,
     missing-blob, or corrupt-`.meta` mismatch -> exit `2`.
 
@@ -592,9 +595,10 @@ structured inspection:
 
 To solve both cleanly:
 
-- Inspection functions collect warnings into a `WarningCollector` (backed by a
-  `Mutex<Vec<LoomWarning>>` or passed explicitly as `&WarningCollector`) so
-  parallel worker threads record into the same report deterministically.
+- Inspection functions accept an explicit `&WarningCollector` (backed by a
+  `Mutex<Vec<LoomWarning>>`) so parallel `rayon` worker-thread safety is
+  compile-time visible and all workers record into the same report
+  deterministically. `with_warning_sink` remains only for legacy/mutator paths.
 - Before returning `InspectionOutcome<T>`, warnings are sorted deterministically
   (by `(code, path, op_uuid, message)`) when produced from parallel work so
   `--json` output is reproducible.
@@ -629,25 +633,30 @@ and canonical `snap_<ULID>` IDs:
 
 - **`loom status`**: Migrates from the flat global `StoreStatusReport` in
   `src/retention.rs` to a scoped `StatusReport` carrying:
-  - `scope`: `"workspace"` or `"global"`
+  - `scope`: `"workspace"`, `"store_summary"`, or `"global"`
   - `store`: `StoreSummary` (`root`, `state`, `state_detail`, `schema_version`,
-    `open_mode`, `cache_budget_bytes`)
+    `open_mode`, `cache_budget_bytes`, plus aggregate tier totals in
+    `"store_summary"` scope)
   - `workspace`: `Option<WorkspaceStatus>` (populated when a workspace manifest
     or lockfile is in scope; extended additively by RFC 0006 for overlap
     partitions and drift lines)
-  - `global`: `Option<GlobalStoreStatus>` (populated in global scope or `--all`:
-    catalog/disk storage observations, Tier 1 pins, Tier 2 workspaces with
-    explicit `ObservationStatus`, Tier 3 cache entries, and sync journal
-    summaries including unreadable journals)
-- **`loom gc --dry-run`**: Wraps `ExtendedGcReport` with `store` summary,
-  `dry_run: true`, `disk_reconciliation: Observation<DiskReconciliation>`
+  - `global`: `Option<GlobalStoreStatus>` (populated only when `--all` requests
+    `"global"` scope: catalog/disk storage observations, Tier 1 pins, Tier 2
+    workspaces with explicit `ObservationStatus`, Tier 3 cache entries, and sync
+    journal summaries including unreadable journals)
+- **`loom gc` / `loom gc --dry-run`**: Wraps `ExtendedGcReport` with `store`
+  summary, `dry_run: bool`, `disk_reconciliation: Observation<DiskReconciliation>`
   (distinguishing catalog-reachable removals from orphan chunks on disk), and
   exact Tier 1/2/3 counts and byte totals.
-- **`loom recover --dry-run`**: Returns `RecoverPreviewReport` containing
-  `dry_run: true`, `store` summary, and `journals: Vec<RecoveryJournalEntry>`
-  (each with `op_uuid`, `state` in `{"original_intact", "restore_backup",
-  "finalize_stage", "resume_backup_cleanup", "ambiguous"}`, `target_path`,
-  `snapshot_id`, `summary`, and optional `help`).
+- **`loom recover` / `loom recover --dry-run`**: Returns `RecoverReport`
+  containing `dry_run: bool`, `store` summary, and
+  `journals: Vec<RecoveryJournalEntry>` (each with `op_uuid`, `state` in
+  `{"original_intact", "restore_backup", "finalize_stage",
+  "resume_backup_cleanup", "ambiguous"}`, `target_path`, `snapshot_id`,
+  `summary`, and optional `help`).
+- **`loom unpin` / `loom unpin --dry-run`**: Returns `UnpinReport` (defined in
+  RFC 0006) containing `dry_run: bool`, `store` summary, target pin details,
+  and chunk-impact counts.
 - **`loom verify`**: Returns `VerifyReport` containing `store` summary,
   `objects_checked`, `chunks_checked`, `meta_files_checked`, and
   `tree_edges_checked` / `map_chunks_checked`, or on failure a structured
@@ -665,37 +674,60 @@ resolution:
 1. If `--all` is passed -> **`global`** scope.
 2. Else if `--manifest <path>` is passed -> **`workspace`** scope rooted at
    that manifest's directory (errors if `<path>` does not exist).
-3. Else if `./loom.toml` or `./loom.lock` exists in the current working
-   directory -> **`workspace`** scope rooted at the current working directory.
-   (No upward parent traversal in v1, matching `LoomManifest::resolve_manifest_path`
-   in `src/recipe.rs` so inspection and `lock`/`fetch`/`checkout` always agree
-   on the active manifest.)
-4. Else -> **`global`** scope (for example, running `loom status` in `$HOME`
-   outside any project).
+3. Else walk upward from the current working directory to the nearest enclosing
+   `loom.toml` or `loom.lock`, **stopping at a `.git` boundary** (a directory
+   containing `.git`, file or folder, is checked and traversal stops there so a
+   stray parent manifest never hijacks an unrelated repository or worktree) ->
+   **`workspace`** scope rooted at that enclosing directory. This upward
+   discovery rule applies consistently across `status`, `lock`, `fetch`, and
+   `checkout`.
+4. Else -> **`store_summary`** scope (for example, running `loom status` in
+   `$HOME` outside any project): returns store state, aggregate tier totals,
+   and concise attention counts without enumerating individual project paths or
+   pin names, along with a hint to pass `--all` for the full store inventory.
 
-#### Workspace Privacy Guarantee
+#### Workspace Privacy Guarantee (Strict Human / `--json` Parity)
 
-When running in **`workspace`** scope:
+Human terminal output and `--json` obey the exact same visibility boundary
+(held as a provisional working default for Stage 2 dogfooding). When running
+without `--all` (`"workspace"` or `"store_summary"` scope):
 
-- The report MUST NOT include filesystem paths of other repositories from
-  `lockfile_roots`.
-- The report MUST NOT list unrelated Tier 1 pin names, unrelated Tier 3
-  `source_summary` URLs/paths, or unrelated `journal/` target paths.
+- Neither human output nor `--json` enumerates filesystem paths of other
+  repositories from `lockfile_roots`.
+- Neither human output nor `--json` lists unrelated Tier 1 pin names, unrelated
+  Tier 3 `source_summary` URLs/paths, or unrelated `journal/` target paths.
 - Unreadable lockfiles belonging to *other* repositories are not read during a
   workspace-scoped query, so they neither stall the query on a hung network
   mount nor leak their paths into `warnings`.
 - If the workspace shares chunks with other local roots (as surfaced by RFC
-  0006), workspace scope may report aggregate counts or byte totals ("shared
-  with 2 other projects / pins") without naming those external paths unless the
-  caller explicitly passes `--all`.
+  0006), workspace scope reports aggregate counts and byte totals (e.g.,
+  `"shared with 2 other protected roots; run \`loom status --all\` to list"`)
+  without naming external projects or pins unless `--all` is explicitly passed.
 
-Commands that are inherently store-wide (`loom verify`, `loom gc --dry-run`,
-`loom recover --dry-run`) always operate in **`global`** scope because their
-answers depend on store-wide reachability or pending store journals.
+Commands that are inherently store-wide (`loom verify`, `loom gc`,
+`loom recover`) always operate in **`global`** scope because their answers
+depend on store-wide reachability or pending store journals.
 
 ---
 
 ### 5. Versioned `--json` Envelope and Structured Errors
+
+`--json` is registered as a global `clap` flag (`#[arg(long, global = true)]`)
+so both `loom --json status` and `loom status --json` work. In
+`schema_version = 1`, `--json` is supported on:
+
+- `loom status` (and alias `loom cache`)
+- `loom verify`
+- `loom gc` (both `--dry-run` and apply, distinguished by `data.dry_run`)
+- `loom recover` (both `--dry-run` and apply, distinguished by `data.dry_run`)
+- `loom unpin` (both `--dry-run` and apply, distinguished by `data.dry_run`)
+
+Invoking `--json` on mutators whose v1 JSON schemas are not yet defined
+(`lock`, `fetch`, `checkout`, `sync`, `ingest`, `pin`, `catalog rebuild`) fails
+cleanly with an explicit unsupported-command error rather than silently
+emitting human prose. CLI argument parse errors from `clap` (such as unknown
+flags) continue to print `clap`'s standard usage message to `stderr` and exit
+with status `2` (working default).
 
 Every command supporting `--json` writes exactly one UTF-8 JSON object to
 `stdout` terminated by a newline:
@@ -987,37 +1019,30 @@ unbounded `stat` storms; therefore:
 
 ## Unresolved Questions
 
-These questions should be settled before advancing to Stage 2 (Accepted):
+Design decisions settled for Stage 2 (`accepted`):
 
-1. **Global vs. per-subcommand `--json`, and mutator coverage:** Using `clap`
-   `#[arg(long, global = true)]` allows both `loom --json status` and
-   `loom status --json`, matching `--store`. Should `--json` be accepted only
-   on inspection commands in Stage 2 (`status`, `gc --dry-run`,
-   `recover --dry-run`, `verify`) and rejected on mutators until their schemas
-   are designed, or should `gc` and `recover` (non-dry-run) also emit the same
-   v1 envelope immediately since they share the same report structs?
-2. **Behavior of `clap` CLI parse errors under `--json`:** If a caller invokes
-   `loom status --json --unknown-flag`, should `clap` print its normal usage
-   message to `stderr` and exit `2` (clap's default), or should Loom intercept
-   parse errors when `--json` appears in `argv` and emit a JSON envelope with
-   `code = "loom::cli::invalid_arguments"`?
-3. **Exit code for `loom verify` on an `Absent` store:** `loom status` and
-   `loom gc --dry-run` cleanly report `store.state = "absent"` with exit code
-   `0`. For `loom verify`, an absent store cannot be certified as verified:
-   should `loom verify` on an `Absent` store exit `1` (`loom::store::not_found`,
-   general error) or `2` (integrity/verification refusal)?
-4. **SQLite query latency at scale (hundreds of Tier 3 snapshots):** Tier A
-   workspace queries avoid `chunks/` disk walks, and Tier B global queries use
-   `snapshot_maps` joined to `map_chunks`. Before Stage 2 implementation
-   freezes, we should benchmark Tier A and Tier B queries on a synthetic store
-   with 500 snapshots and 200,000 chunks to verify whether existing indexes on
-   `snapshot_maps` and `map_chunks` meet sub-100ms workspace latency or require
-   a rebuildable catalog index.
-5. **Warning capture ergonomics (`WarningCollector` vs. `with_warning_sink`):**
-   Should all read functions take an explicit `&WarningCollector` parameter
-   (making parallel `rayon` safety compile-time visible) while keeping
-   `with_warning_sink` only for legacy/mutator paths, or should `src/diag.rs`
-   replace the `thread_local!` sink with a task/scope-propagated collector?
+- **`--json` command boundary (Decision):** Global `--json` is accepted on
+  `status`, `verify`, `gc`, `recover`, and `unpin` both with and without
+  `--dry-run` (same typed report structs with `dry_run: bool`); other mutators
+  reject `--json` cleanly until their schemas are designed.
+- **Workspace discovery (Decision):** Walk upward from CWD to the nearest
+  enclosing `loom.toml` / `loom.lock`, stopping at a `.git` boundary,
+  consistently across `status`, `lock`, `fetch`, and `checkout`.
+- **Working defaults held for Stage 2 dogfooding:**
+  - Strict human/`--json` visibility parity (without `--all`, neither surface
+    enumerates other repos or pins; outside a workspace, both show
+    `store_summary` + `--all` hint).
+  - Standard `clap` CLI parse errors (`stderr` + exit `2`) under `--json`.
+  - `loom verify` on an `Absent` store exits `1` (`loom::store::not_found`).
+  - Explicit `&WarningCollector` parameter on read/accounting functions for
+    compile-time `rayon` safety (`with_warning_sink` retained for legacy
+    mutators).
+
+Remaining Stage 2 empirical check:
+
+1. **SQLite query latency at scale (500 snapshots / 200,000 chunks):**
+   Benchmark Tier A workspace queries and Tier B global queries during Stage 2
+   PER and add a rebuildable catalog index only if Tier A exceeds 100 ms.
 
 ## Future Possibilities
 

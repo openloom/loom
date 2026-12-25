@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 axioms:
   - explicit-durability-boundaries
   - inspection-preserves-state
@@ -28,10 +28,12 @@ global snapshot on every run, Loom:
    lockfile, and local store, with `loom status --all` as the global drill-down
    featuring a disjoint chunk-set incidence matrix with deterministic column
    capping.
-3. Adds non-destructive multi-root "what-if" cleanup previews (`loom unpin
-   --dry-run`, enriched `loom gc --dry-run`, and an opt-in interactive selector
+3. Adds non-destructive multi-root "what-if" cleanup previews anchored on
+   `loom gc` (`loom gc --dry-run --what-if-drop <root>...` in both human and
+   `--json` modes, read-only `loom gc --interactive` / `-i` terminal selector
    that evaluates root unions in memory and emits copyable CLI commands rather
-   than mutating files).
+   than mutating files, plus `loom unpin --dry-run` and enriched `loom gc
+   --dry-run`), keeping `loom status` purely descriptive.
 4. Surfaces truthful retention context: unreadable or corrupt lockfiles
    retained conservatively, damaged sync journals blocking cleanup, optional
    pin reasons (`loom pin --reason "..."`), and advisory *last recorded
@@ -196,7 +198,7 @@ Artifacts (3 declared):
 Workspace Storage (currently locked snapshots in local store):
   Files if checked out:              4.65 GiB
   Distinct stored chunks:            4.29 GiB
-    Shared with other protected:     3.82 GiB  (compiler-next, pin:release-2.3-sdk)
+    Shared with other protected:     3.82 GiB  (2 other protected roots; run `loom status --all` to list)
     Shared only with cache:        180.00 MiB  (demotes to Tier 3 if workspace is dropped)
     Only used here:                300.00 MiB  (immediately eligible for `loom gc` if dropped)
 
@@ -216,12 +218,12 @@ Notice what happens immediately:
 - Because `loom status` reads `catalog.sqlite` rather than walking every file
   in `chunks/`, default workspace inspection stays fast even on stores with
   tens of thousands of chunks.
-- When `loom status` is run outside any project directory (no `loom.toml` or
-  `loom.lock` found), human terminal output displays the global overview below
-  directly so running `loom status` from `$HOME` answers "where did my space
-  go?" in one command. (In `--json` mode under RFC 0005, default output outside
-  a workspace stays scoped to the store summary unless `--all` is passed so
-  host tools and agents never receive unrelated local paths unexpectedly.)
+- Human output and `--json` share the exact same visibility boundary (RFC 0005):
+  without `--all`, neither surface enumerates unrelated project paths or pin
+  names. When run outside any project directory (no enclosing `loom.toml` or
+  `loom.lock`), both human and `--json` return the concise `store_summary`
+  (aggregate tier totals, attention counts, and a hint to run `loom status
+  --all`).
 
 ### Global Drill-Down: `loom status --all` and the Incidence Matrix
 
@@ -268,7 +270,8 @@ Shared Chunk Sets (disjoint - every chunk appears in exactly one row):
 Tip: Preview removing roots without modifying anything:
   `loom unpin release-2.3-sdk --dry-run`
   `loom gc --dry-run`
-  `loom status --interactive`
+  `loom gc --dry-run --what-if-drop ~/src/compiler-main/loom.lock --what-if-drop ~/src/compiler-next/loom.lock`
+  `loom gc --interactive`
 ```
 
 Look at how readable the incidence matrix is:
@@ -334,12 +337,21 @@ If an unreadable sync journal exists in `journal/`, `loom gc --dry-run` reports
 the damaged journal path and states plainly that real `loom gc` will refuse to
 delete chunks until `loom recover` resolves it.
 
-#### Multi-root interactive selector: `loom status --interactive`
+#### Multi-root what-if previews: `loom gc --dry-run --what-if-drop` and `loom gc --interactive`
 
-When a user wants to explore combinations of roots ("what if I retire both
-`compiler-main` and `compiler-next`, and also prune cache?"), they opt in to
-the terminal selector with `loom status --interactive` (or `loom gc
---interactive`, see Unresolved Questions):
+When a user or coding agent wants to evaluate combinations of roots ("what if I
+retire both `compiler-main` and `compiler-next`, and also prune cache?"), both
+non-interactive and interactive entry points live on `loom gc` (keeping `loom
+status` purely descriptive):
+
+- **Non-interactive (human + `--json`):**
+  `loom gc --dry-run --what-if-drop <root>... [--prune-cache]` evaluates
+  `newly_eligible(S)` over the named pins (`pin:<name>` or `snap_<ULID>`) and
+  workspace lockfile paths and emits the exact `CleanupPreview` breakdown
+  without modifying anything.
+- **Interactive terminal selector:**
+  `loom gc --interactive` (short `-i`) opens a strictly read-only terminal
+  selector over the same `RetentionAnalysis` snapshot:
 
 ```text
 What-if cleanup preview (read-only - nothing is deleted or modified)
@@ -603,17 +615,17 @@ When `loom status` runs without `--all`:
 1. **Workspace resolution:**
    - If `--manifest <path>` is passed, load that manifest (failing with a
      structured error if it does not exist or is invalid).
-   - Otherwise, check the current directory for `loom.toml` and/or `loom.lock`
-     (matching `LoomManifest::resolve_manifest_path` in `src/recipe.rs`; see
-     Unresolved Questions on whether upward parent-directory discovery should
-     be added across Loom commands).
-   - If neither `loom.toml` nor `loom.lock` exists in the workspace:
-     - Human terminal output prints a one-line notice ("No `loom.toml` or
-       `loom.lock` in current directory; showing store overview.") and displays
-       the global store view.
-     - `--json` output (RFC 0005) returns `scope: "store_summary"` with
-       aggregate tier totals and warnings, omitting unrelated local workspace
-       paths and pin names unless `--all` is explicitly passed.
+   - Otherwise, walk upward from the current working directory to the nearest
+     enclosing `loom.toml` or `loom.lock`, **stopping at a `.git` boundary**
+     (a directory containing `.git`, file or directory, is checked and parent
+     traversal stops there). This shared helper replaces CWD-only lookup in
+     `LoomManifest::resolve_manifest_path` so `status`, `lock`, `fetch`, and
+     `checkout` resolve workspaces identically from subdirectories.
+   - If neither `loom.toml` nor `loom.lock` exists within the search boundary,
+     both human output and `--json` (RFC 0005) return `scope: "store_summary"`
+     with aggregate tier totals, attention counts, and a hint to pass `--all`,
+     omitting unrelated local workspace paths and pin names (strict human /
+     `--json` parity).
 
 2. **Per-artifact three-way drift classification:**
    For the union of artifact names across `loom.toml` (if present) and
@@ -639,11 +651,11 @@ When `loom status` runs without `--all`:
    without crashing the store summary.
 
 3. **Workspace-scoped privacy boundary:**
-   In `loom status --json` (without `--all`), the `shared_with_protected_bytes`
-   quantity is reported accurately, while the `other_protected_holder_count`
-   gives the count of other roots without enumerating unrelated workspace
-   filesystem paths outside the current project. Passing `--all` opts into the
-   full root list and incidence matrix.
+   In default `loom status` (both human output and `--json`, without `--all`),
+   `shared_with_protected_bytes` and `other_protected_holder_count` are
+   reported accurately without naming unrelated workspace filesystem paths or
+   pin names outside the current project. Passing `--all` opts into the full
+   root list and incidence matrix.
 
 ### 4. Disjoint Chunk-Set Incidence Matrix and Column Capping
 
@@ -711,12 +723,11 @@ registered `lockfile_path` into one of four observable states (extending
 `fs::read_to_string(lockfile_path)` as `Stale`. On macOS and Linux, however,
 reading `/Volumes/ArchiveSSD/repo/loom.lock` when `ArchiveSSD` is unmounted
 also returns `ENOENT` (`NotFound`), which would cause `loom gc` to prune a
-disconnected drive's lockfile roots! Stage 2 implementation of this RFC should
-check whether the lockfile's mountpoint or volume root is absent (for example,
-recording volume/device identity in `lockfile_roots` or detecting missing
-`/Volumes/<name>` / `/mnt/<name>` / unmounted Windows drive letters) so an
-unmounted drive classifies as `Unreadable { reason: "volume not mounted" }`
-rather than `Stale`.
+disconnected drive's lockfile roots! Stage 2 bundles nullable volume/mountpoint
+metadata columns on `lockfile_roots` into the same `SCHEMA_USER_VERSION = 2`
+migration as `pins.reason` (with a mount-prefix fallback for migrated v1 rows
+where volume metadata is `NULL`) so an unmounted external drive classifies as
+`Unreadable { reason: "volume not mounted" }` rather than `Stale`.
 
 #### Damaged Sync Journals Blocking Cleanup
 
@@ -765,20 +776,21 @@ Therefore, pin reasons cannot be smuggled into `LMTA` v1 without breaking older
 decoders. The proposed migration path is strictly additive and non-disruptive:
 
 - **SQLite (`SCHEMA_USER_VERSION = 2`):** On writable open of a v1 catalog,
-  execute `ALTER TABLE pins ADD COLUMN reason TEXT;` and bump `PRAGMA
+  execute `ALTER TABLE pins ADD COLUMN reason TEXT;` together with nullable
+  volume/mountpoint metadata on `lockfile_roots` and bump `PRAGMA
   user_version = 2` inside a single transaction. On read-only open
   (`open_readonly_consistent`), Loom accepts both `user_version = 1` (treating
-  `reason` as `NULL`) and `user_version = 2` without migrating or writing to
-  disk (`inspection-preserves-state`).
+  `reason` and volume metadata as `NULL`) and `user_version = 2` without
+  migrating or writing to disk (`inspection-preserves-state`).
 - **`.meta` disaster recovery (`META_VERSION_V2 = 2`):** Extend `MetaPin` with
   `pub reason: Option<String>`. `SnapshotMetaExport::decode` supports both v1
   (decoding `reason: None`) and v2 (reading `reason: read_opt_str()?` after
   `pinned_at`). When encoding, Loom writes `META_VERSION_V1` if every pin in
   the export has `reason == None`, and `META_VERSION_V2` only when at least one
-  pin carries a reason. This keeps existing `.meta` files bit-for-bit readable
-  by older Loom binaries whenever `--reason` is not used, while preserving pin
-  reasons across `loom catalog rebuild` whenever `--reason` is used. (See
-  Unresolved Questions for the alternative of writing v2 unconditionally.)
+  pin carries a reason (working default). This keeps existing `.meta` files
+  bit-for-bit readable by older Loom binaries whenever `--reason` is not used,
+  while preserving pin reasons across `loom catalog rebuild` whenever
+  `--reason` is used.
 
 #### Last Recorded Checkout Age (No "Unused" Claims, No Auto-Expiry)
 
@@ -806,15 +818,15 @@ ingest that has never been checked out):
 
 | Command | Behavior |
 | --- | --- |
-| `loom status [--manifest <path>]` (alias `cache`) | Workspace-first report when `loom.toml` or `loom.lock` is present (with three-way drift lines and five-quantity accounting); store overview when run outside a project (store summary in `--json`). Strictly non-creating. |
+| `loom status [--manifest <path>]` (alias `cache`) | Workspace-first report when an enclosing `loom.toml` or `loom.lock` is found (walking up to `.git`), with three-way drift lines and five-quantity accounting; concise `store_summary` with `--all` hint outside a project (strict human / `--json` parity). Purely descriptive and strictly non-creating. |
 | `loom status --all [--max-columns <N>] [--no-truncate] [--scan-blobs]` | Global drill-down across Tier 1, Tier 2, Tier 3, attention items, and the disjoint chunk-set incidence matrix. Strictly non-creating. |
-| `loom status --interactive` (or `-i`) | Opt-in read-only terminal "what-if" selector evaluating `newly_eligible(S)` over toggled roots and printing copyable commands on exit. Refuses to launch without a TTY. |
-| `loom unpin <target> --dry-run` | Previews removing a pin (or all active pins on `snap_<ULID>`), showing newly unreachable bytes, newly demoted cache bytes, and remaining protected holders. |
-| `loom gc --dry-run [--cache-budget <size>] [--prune-cache]` | Previews stale lockfile pruning, retained unreadable lockfiles, blocked sync journals, Band A / Band B eviction candidates, and newly eligible chunk bytes using `RetentionAnalysis`. |
+| `loom gc --dry-run [--cache-budget <size>] [--prune-cache] [--what-if-drop <root>...]` | Previews stale lockfile pruning, retained unreadable lockfiles, blocked sync journals, Band A / Band B eviction candidates, and—when `--what-if-drop` is repeated—multi-root `newly_eligible(S)` union cleanup impact in both human and `--json` modes using `RetentionAnalysis`. |
+| `loom gc --interactive` (or `-i`) | Opt-in read-only terminal "what-if" selector evaluating `newly_eligible(S)` over toggled roots and printing copyable commands on exit. Refuses to launch without a TTY and never deletes files. |
+| `loom unpin <target> [--dry-run]` | Removes a pin (or previews removal with `--dry-run`), reporting newly unreachable bytes, newly demoted cache bytes, and remaining protected holders in human or `--json` mode. |
 | `loom pin <ref> [--name <tag>] [--reason <text>]` | Stores optional pin reason in `pins.reason` and `snapshots/<id>.meta`. Same `--reason` option allowed on `ingest --name` and `sync --name`. |
 
-All read commands above inherit `--json` envelope formatting and exit codes
-from RFC 0005.
+`status`, `gc`, and `unpin` (both `--dry-run` and non-dry-run) inherit the
+versioned `--json` envelope and exit codes from RFC 0005.
 
 ### 7. Honest OS Block and CoW Extent Caveat
 
@@ -945,37 +957,26 @@ scanning directories and filesystem extent maps (`FIEMAP` / APFS clone counts).
 
 ## Unresolved Questions
 
-These questions should be settled before advancing RFC 0006 to Stage 2
-(`accepted`):
+Design decisions settled for Stage 2 (`accepted`):
 
-1. **Interactive selector entry point (`--interactive` flag vs. subcommand):**
-   Should the read-only terminal "what-if" selector live under `loom status
-   --interactive` (short `-i`), under `loom gc --interactive`, both as aliases
-   for the same view, or as a dedicated subcommand (such as `loom clean
-   --preview`)?
-2. **Column capping defaults and grouping order for `loom status --all`:**
-   Is `6` columns (`current workspace` + top protected roots + `other protected
-   (k)` + `cache`) the right default cap across standard 80–120 column
-   terminals, and should Tier 1 pins always get priority over Tier 2 workspaces
-   in column selection or rank purely by overlap/distinct bytes?
-3. **`LMTA` `.meta` versioning policy for `loom pin --reason`:**
-   Should `SnapshotMetaExport::encode` write `META_VERSION_V1` whenever a
-   snapshot has no pin reasons and `META_VERSION_V2` only when a reason is
-   present (maximizing backward readability with Loom v1 binaries), or write
-   `META_VERSION_V2` unconditionally on all new writes for simpler code and
-   test coverage?
-4. **Workspace discovery depth (`./loom.toml` vs. walking parent directories):**
-   Today `LoomManifest::resolve_manifest_path` checks only `./loom.toml`.
-   Should `loom status` match that exact current-directory rule, or should Loom
-   walk upward to the nearest enclosing `loom.toml` / `loom.lock` (stopping at
-   filesystem root or `.git` boundary) consistently across `status`, `lock`,
-   `fetch`, and `checkout`?
-5. **Unmounted external volume detection for `lockfile_roots`:**
-   Today `verify_lockfile_roots_on_disk` marks any `ErrorKind::NotFound` as
-   `Stale`. Should Stage 2 record volume/mountpoint metadata in
-   `lockfile_roots` (so an unmounted external SSD classifies as `Unreadable`
-   rather than `Stale`), or start with a simpler heuristic checking whether the
-   registered lockfile's mount prefix exists?
+- **Multi-root cleanup preview entry points (Decision):** Anchored on `loom gc`
+  — both non-interactive `loom gc --dry-run --what-if-drop <root>...` (human +
+  `--json`) and the read-only `loom gc --interactive` (`-i`) terminal selector
+  ship in Stage 2, keeping `loom status` purely descriptive.
+- **Workspace discovery depth (Decision):** Walk upward from CWD to the nearest
+  enclosing `loom.toml` / `loom.lock`, stopping at a `.git` boundary,
+  consistently across `status`, `lock`, `fetch`, and `checkout`.
+- **Working defaults held for Stage 2 dogfooding:**
+  - Strict human/`--json` visibility parity without `--all` (no naming of
+    unrelated repos or pins; concise `store_summary` outside a workspace).
+  - Incidence matrix capped at `6` columns by default (`current workspace` if
+    present, top protected roots by overlap/distinct bytes, `other protected
+    (k)`, and `cache`).
+  - Selective `META_VERSION_V1` / `META_VERSION_V2` `.meta` encoding (v1 when
+    no pin reasons are present, v2 when any pin carries a reason).
+  - Volume/mountpoint metadata bundled on `lockfile_roots` in the same
+    `SCHEMA_USER_VERSION = 2` migration as `pins.reason` (with mount-prefix
+    fallback for migrated v1 rows).
 
 ## Future Possibilities
 

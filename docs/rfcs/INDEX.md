@@ -4,9 +4,9 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5 | 2 | 0 | 4 | 0 | 0 |
+| 5 | 0 | 2 | 4 | 0 | 0 |
 
-## Proposals (Stage 1)
+## Accepted (Stage 2)
 
 - [0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)
 - [0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)
