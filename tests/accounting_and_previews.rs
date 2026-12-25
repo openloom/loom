@@ -449,7 +449,7 @@ transforms = [{ op = "raw", filename = "b.bin" }]
     let local_ws = analysis
         .workspaces
         .iter()
-        .find(|w| w.lockfile_path.ends_with("proj/loom.lock"))
+        .find(|w| Path::new(&w.lockfile_path).ends_with(Path::new("proj").join("loom.lock")))
         .expect("local workspace present");
     assert_eq!(local_ws.live_artifact_count, 1);
     assert_eq!(
