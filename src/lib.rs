@@ -5,6 +5,7 @@ pub mod chunker;
 pub mod diag;
 pub mod error;
 pub mod fs_meta;
+pub mod inspect;
 pub mod journal;
 pub mod meta;
 pub mod ops;

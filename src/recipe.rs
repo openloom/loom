@@ -304,16 +304,109 @@ impl LoomManifest {
             return Ok(p.to_path_buf());
         }
         let cwd = std::env::current_dir()?;
-        let candidate = cwd.join("loom.toml");
-        if candidate.exists() {
-            return Ok(candidate);
+        if let Some(found) = discover_manifest_upward(&cwd) {
+            return Ok(found);
         }
         Err(LoomError::RecipeInvalid {
-            path: candidate,
-            reason: "no `loom.toml` found in current directory".to_owned(),
+            path: cwd.join("loom.toml"),
+            reason: "no `loom.toml` found in current directory or enclosing repository".to_owned(),
             help: Some("Create a `loom.toml` or pass `--manifest <path>`.".to_owned()),
         })
     }
+}
+
+/// Resolved workspace directory and optional `loom.toml` / `loom.lock` paths (RFC 0005 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceLocation {
+    pub root_dir: PathBuf,
+    pub manifest_path: Option<PathBuf>,
+    pub lockfile_path: Option<PathBuf>,
+}
+
+/// Walk upward from `start_dir` to find the nearest enclosing `loom.toml`,
+/// stopping after inspecting a directory that contains `.git` (file or directory).
+pub fn discover_manifest_upward(start_dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        let candidate = dir.join("loom.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Resolve the active workspace for inspection commands (RFC 0005 §4):
+/// - If `manifest_override` is given, resolve relative paths against `start_dir`, validate
+///   it is a regular file, and root the workspace at its directory.
+/// - Otherwise walk upward from `start_dir` looking for `loom.toml` or `loom.lock`,
+///   stopping after inspecting any directory containing `.git` (file or folder).
+pub fn discover_workspace(
+    manifest_override: Option<&Path>,
+    start_dir: &Path,
+) -> Result<Option<WorkspaceLocation>> {
+    let abs_start = if start_dir.is_absolute() {
+        start_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(start_dir)
+    };
+    let canon_start = fs::canonicalize(&abs_start).unwrap_or(abs_start);
+
+    if let Some(override_path) = manifest_override {
+        let abs = if override_path.is_absolute() {
+            override_path.to_path_buf()
+        } else {
+            canon_start.join(override_path)
+        };
+        if !abs.is_file() {
+            return Err(LoomError::RecipeInvalid {
+                path: abs,
+                reason: "manifest file does not exist or is not a file".to_owned(),
+                help: Some("Pass an existing `loom.toml` file path to `--manifest`.".to_owned()),
+            });
+        }
+        let parent = abs
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let root_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let manifest_path = root_dir.join(
+            abs.file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("loom.toml")),
+        );
+        let lock_candidate = root_dir.join("loom.lock");
+        let lockfile_path = lock_candidate.is_file().then_some(lock_candidate);
+        return Ok(Some(WorkspaceLocation {
+            root_dir,
+            manifest_path: Some(manifest_path),
+            lockfile_path,
+        }));
+    }
+
+    let mut cur = Some(canon_start.as_path());
+    while let Some(dir) = cur {
+        let m = dir.join("loom.toml");
+        let l = dir.join("loom.lock");
+        let has_m = m.is_file();
+        let has_l = l.is_file();
+        if has_m || has_l {
+            let root_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            return Ok(Some(WorkspaceLocation {
+                manifest_path: has_m.then(|| root_dir.join("loom.toml")),
+                lockfile_path: has_l.then(|| root_dir.join("loom.lock")),
+                root_dir,
+            }));
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(None)
 }
 
 fn normalize_sha256(manifest_path: &Path, artifact: &str, raw: &str) -> Result<String> {

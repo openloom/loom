@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Serialize, Serializer};
 
 use crate::fs_meta::MetadataClass;
 
@@ -37,6 +39,11 @@ pub enum LoomWarning {
         path: PathBuf,
         reason: String,
     },
+    /// `catalog.sqlite` is missing or uninitialized while inspecting on-disk journals.
+    IncompleteCatalog {
+        path: PathBuf,
+        reason: String,
+    },
     /// A read-only store had pending sync journals that could not be recovered
     /// automatically during startup.
     ReadOnlyStoreSkippedRecovery,
@@ -46,6 +53,210 @@ pub enum LoomWarning {
         target: PathBuf,
         summary: String,
     },
+}
+
+/// Stable JSON representation of [`LoomWarning`] (`schema_version = 1`, RFC 0005 §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SerializedWarning {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl LoomWarning {
+    /// Stable `loom::warning::*` diagnostic code for this warning.
+    pub fn code(&self) -> &'static str {
+        match self {
+            LoomWarning::DroppedSyncMetadata { .. } => "loom::warning::dropped_sync_metadata",
+            LoomWarning::UnreadableLockfile { .. } => "loom::warning::unreadable_lockfile",
+            LoomWarning::CorruptLockfile { .. } => "loom::warning::corrupt_lockfile",
+            LoomWarning::UnreadableJournal { .. } => "loom::warning::unreadable_journal",
+            LoomWarning::IncompleteCatalog { .. } => "loom::warning::incomplete_catalog",
+            LoomWarning::ReadOnlyStoreSkippedRecovery => {
+                "loom::warning::readonly_store_skipped_recovery"
+            }
+            LoomWarning::StartupRecoveryApplied { .. } => "loom::warning::startup_recovery_applied",
+        }
+    }
+
+    /// Plain-language message without the leading `loom: warning: ` CLI prefix.
+    pub fn plain_message(&self) -> String {
+        match self {
+            LoomWarning::DroppedSyncMetadata {
+                class,
+                rel_path,
+                detail,
+            } => {
+                let kind = match class {
+                    MetadataClass::Security => "security",
+                    MetadataClass::AppOrDesktop => "application/desktop",
+                };
+                format!("dropping {kind} metadata on `{rel_path}`: {detail}")
+            }
+            LoomWarning::UnreadableLockfile { path, reason } => format!(
+                "could not read lockfile `{}` ({reason}); keeping its artifacts until Loom can check it",
+                path.display()
+            ),
+            LoomWarning::CorruptLockfile { path, reason } => format!(
+                "could not parse lockfile `{}` ({reason}); keeping its artifacts conservatively",
+                path.display()
+            ),
+            LoomWarning::UnreadableJournal { path, reason } => format!(
+                "could not read sync journal `{}` ({reason}); cleanup is blocked until resolved",
+                path.display()
+            ),
+            LoomWarning::IncompleteCatalog { path, reason } => format!(
+                "catalog `{}` is incomplete ({reason}); run `loom catalog rebuild` before applying recovery",
+                path.display()
+            ),
+            LoomWarning::ReadOnlyStoreSkippedRecovery => {
+                "store is read-only; skipping automatic recovery for pending sync journal(s)"
+                    .to_owned()
+            }
+            LoomWarning::StartupRecoveryApplied {
+                op_uuid,
+                target,
+                summary,
+            } => format!("{summary} (sync {op_uuid} for `{}`)", target.display()),
+        }
+    }
+
+    pub fn to_serialized(&self) -> SerializedWarning {
+        let mut sw = SerializedWarning {
+            code: self.code(),
+            message: self.plain_message(),
+            class: None,
+            rel_path: None,
+            detail: None,
+            path: None,
+            reason: None,
+            op_uuid: None,
+            target: None,
+            summary: None,
+        };
+        match self {
+            LoomWarning::DroppedSyncMetadata {
+                class,
+                rel_path,
+                detail,
+            } => {
+                sw.class = Some(match class {
+                    MetadataClass::Security => "security",
+                    MetadataClass::AppOrDesktop => "app_or_desktop",
+                });
+                sw.rel_path = Some(rel_path.clone());
+                sw.detail = Some(detail.clone());
+            }
+            LoomWarning::UnreadableLockfile { path, reason }
+            | LoomWarning::CorruptLockfile { path, reason }
+            | LoomWarning::UnreadableJournal { path, reason }
+            | LoomWarning::IncompleteCatalog { path, reason } => {
+                sw.path = Some(path.to_string_lossy().into_owned());
+                sw.reason = Some(reason.clone());
+            }
+            LoomWarning::ReadOnlyStoreSkippedRecovery => {}
+            LoomWarning::StartupRecoveryApplied {
+                op_uuid,
+                target,
+                summary,
+            } => {
+                sw.op_uuid = Some(op_uuid.clone());
+                sw.target = Some(target.to_string_lossy().into_owned());
+                sw.summary = Some(summary.clone());
+            }
+        }
+        sw
+    }
+
+    fn sort_key(&self) -> (&'static str, String, String, String) {
+        let sw = self.to_serialized();
+        (
+            sw.code,
+            sw.path
+                .or(sw.target)
+                .or(sw.rel_path)
+                .unwrap_or_default(),
+            sw.op_uuid.unwrap_or_default(),
+            sw.message,
+        )
+    }
+}
+
+impl Serialize for LoomWarning {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_serialized().serialize(serializer)
+    }
+}
+
+/// Thread-safe warning collector passed explicitly into inspection functions so
+/// parallel (`rayon`) worker threads record deterministically into the same report.
+#[derive(Debug, Default)]
+pub struct WarningCollector {
+    warnings: Mutex<Vec<LoomWarning>>,
+}
+
+impl WarningCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, warning: LoomWarning) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(warning);
+    }
+
+    pub fn extend<I: IntoIterator<Item = LoomWarning>>(&self, iter: I) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(iter);
+    }
+
+    /// Snapshot warnings in deterministic order without draining.
+    pub fn snapshot_sorted(&self) -> Vec<LoomWarning> {
+        let mut out = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        out.sort_by_key(LoomWarning::sort_key);
+        out
+    }
+
+    /// Consume the collector and return deterministically sorted warnings.
+    pub fn into_sorted_vec(self) -> Vec<LoomWarning> {
+        let mut out = self
+            .warnings
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner());
+        out.sort_by_key(LoomWarning::sort_key);
+        out
+    }
+}
+
+/// Shared return wrapper for library inspection functions: pairs the typed report
+/// payload with the exact warnings observed while building it (RFC 0005 §3).
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectionOutcome<T> {
+    pub data: T,
+    pub warnings: Vec<LoomWarning>,
 }
 
 impl fmt::Display for LoomWarning {
@@ -78,6 +289,11 @@ impl fmt::Display for LoomWarning {
             LoomWarning::UnreadableJournal { path, reason } => write!(
                 f,
                 "loom: warning: could not read sync journal `{}` ({reason}); cleanup is blocked until resolved",
+                path.display()
+            ),
+            LoomWarning::IncompleteCatalog { path, reason } => write!(
+                f,
+                "loom: warning: catalog `{}` is incomplete ({reason}); run `loom catalog rebuild` before applying recovery",
                 path.display()
             ),
             LoomWarning::ReadOnlyStoreSkippedRecovery => write!(

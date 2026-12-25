@@ -90,14 +90,16 @@ impl CheckoutReport {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct VerifyReport {
     pub objects_checked: usize,
     pub chunks_checked: usize,
     pub meta_files_checked: usize,
+    pub tree_edges_checked: usize,
+    pub map_chunks_checked: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GcReport {
     pub dry_run: bool,
     pub snapshots_removed: usize,
@@ -623,7 +625,14 @@ enum ResolvedSubpath {
 fn open_catalog_for_read(paths: &StorePaths) -> Result<Catalog> {
     match Catalog::open_writable(&paths.catalog_path) {
         Ok(c) => Ok(c),
-        Err(_) => Catalog::open_readonly(&paths.catalog_path),
+        Err(e @ LoomError::StoreSchemaTooNew { .. }) => Err(e),
+        Err(_) => match Catalog::open_readonly_consistent(&paths.catalog_path)? {
+            Some(c) => Ok(c),
+            None => Err(LoomError::StoreIncomplete {
+                root: paths.root.clone(),
+                reason: "missing `catalog.sqlite`".to_owned(),
+            }),
+        },
     }
 }
 
@@ -721,10 +730,12 @@ fn resolve_checkout_ref_with_autofetch(
         ));
     }
 
-    // Bare `<ref>` without `--manifest`: check BOTH local Tier 1 pin AND current project's `loom.toml`
-    // so pin-vs-`loom.lock` name collisions fail closed instead of silently shadowing (RFC 0004 §7)!
+    // Bare `<ref>` without `--manifest`: check BOTH local Tier 1 pin AND enclosing project's
+    // `loom.toml` (walking up to `.git`) so pin-vs-`loom.lock` collisions fail closed (RFC 0004 §7).
     if let RefTarget::Unprefixed(name) = &parsed.target {
-        let cwd_manifest_path = std::env::current_dir().ok().map(|d| d.join("loom.toml"));
+        let cwd_manifest_path = std::env::current_dir()
+            .ok()
+            .and_then(|d| crate::recipe::discover_manifest_upward(&d));
         let pin_match = cat.get_active_pin_by_name(name)?;
         let pin_snap = match pin_match {
             Some(p) => Some(
@@ -1377,9 +1388,10 @@ pub fn pin_artifact(
             Ok(res) => res,
             Err(LoomError::NotFound(_)) => {
                 // Also allow pinning an already-fetched `loom.lock` artifact by name!
-                let mp = std::env::current_dir().ok().map(|d| d.join("loom.toml"));
+                let mp = std::env::current_dir()
+                    .ok()
+                    .and_then(|d| crate::recipe::discover_manifest_upward(&d));
                 if let Some(mp) = mp
-                    && mp.exists()
                     && let Ok(manifest) = LoomManifest::load(&mp, false)
                     && manifest.artifacts.contains_key(artifact_name)
                 {
@@ -1523,19 +1535,17 @@ pub fn unpin_artifact(paths: &StorePaths, target: &str) -> Result<usize> {
 }
 
 pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
-    let _lock = paths.try_acquire_shared_existing()?;
-    let Some(cat) = Catalog::open_readonly_consistent(&paths.catalog_path)? else {
-        if paths.exists_on_disk() {
-            return Err(LoomError::Catalog(format!(
-                "store at `{}` is missing `catalog.sqlite`; run `loom catalog rebuild`",
-                paths.root.display()
-            )));
-        }
-        return Err(LoomError::NotFound(format!(
+    match crate::catalog::open_store_readonly(paths)? {
+        crate::catalog::StoreOpenState::Absent => Err(LoomError::NotFound(format!(
             "no Loom store found at `{}`",
             paths.root.display()
-        )));
-    };
+        ))),
+        crate::catalog::StoreOpenState::Ready(ro) => verify_catalog_locked(paths, &ro.catalog),
+        other => Err(other.into_error(paths).unwrap()),
+    }
+}
+
+pub(crate) fn verify_catalog_locked(paths: &StorePaths, cat: &Catalog) -> Result<VerifyReport> {
     let blob_store = LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
     let mut report = VerifyReport::default();
 
@@ -1560,7 +1570,7 @@ pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
     for row in rows {
         let (kind, dig_vec, bytes) = row.map_err(|e| LoomError::Catalog(e.to_string()))?;
         let expected: [u8; 32] = dig_vec.try_into().map_err(|bad: Vec<u8>| {
-            LoomError::Catalog(format!("corrupt object digest len {}", bad.len()))
+            LoomError::CatalogIntegrity(format!("corrupt object digest len {}", bad.len()))
         })?;
         let actual = *blake3::hash(&bytes).as_bytes();
         if actual != expected {
@@ -1595,19 +1605,21 @@ pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
         .query_row("SELECT COUNT(*) FROM tree_edges", [], |r| r.get(0))
         .map_err(|e| LoomError::Catalog(e.to_string()))?;
     if actual_tree_edges as usize != expected_tree_edges {
-        return Err(LoomError::Catalog(format!(
+        return Err(LoomError::CatalogIntegrity(format!(
             "tree_edges index mismatch: expected {expected_tree_edges} rows, found {actual_tree_edges}"
         )));
     }
+    report.tree_edges_checked = expected_tree_edges;
     let actual_map_chunks: i64 = cat
         .conn()
         .query_row("SELECT COUNT(*) FROM map_chunks", [], |r| r.get(0))
         .map_err(|e| LoomError::Catalog(e.to_string()))?;
     if actual_map_chunks as usize != expected_map_chunks {
-        return Err(LoomError::Catalog(format!(
+        return Err(LoomError::CatalogIntegrity(format!(
             "map_chunks index mismatch: expected {expected_map_chunks} rows, found {actual_map_chunks}"
         )));
     }
+    report.map_chunks_checked = expected_map_chunks;
 
     // 2. Verify all referenced chunks exist AND all chunks on disk pass BLAKE3 verification.
     let disk_chunks: HashSet<ChunkDigest> = blob_store.list_all()?.into_iter().collect();
@@ -1620,9 +1632,17 @@ pub fn verify_store(paths: &StorePaths) -> Result<VerifyReport> {
     for cdig in &disk_chunks {
         let mut r = blob_store.open_read(*cdig)?;
         loop {
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    return Err(LoomError::DigestMismatch {
+                        kind: "chunk blob",
+                        expected: cdig.to_canonical(),
+                        actual: e.to_string(),
+                    });
+                }
+                Err(e) => return Err(LoomError::Io(e)),
             }
         }
         report.chunks_checked += 1;

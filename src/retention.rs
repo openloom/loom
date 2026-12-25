@@ -101,6 +101,10 @@ pub struct ExtendedGcReport {
     pub evictable_bytes_before: u64,
     pub evictable_bytes_after: u64,
     pub budget_bytes: u64,
+    pub catalog_chunks_removed: usize,
+    pub catalog_bytes_freed: u64,
+    pub orphan_chunks_removed: usize,
+    pub orphan_bytes_freed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -666,21 +670,42 @@ fn format_source_summary(src: &RecipeSource) -> String {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-struct LockfileRow {
-    lockfile_path: String,
-    artifact_name: String,
-    snapshot_id: String,
-    tree_digest: TreeDigest,
+pub(crate) struct LockfileRow {
+    pub(crate) lockfile_path: String,
+    pub(crate) artifact_name: String,
+    pub(crate) snapshot_id: String,
+    pub(crate) tree_digest: TreeDigest,
 }
 
 #[derive(Debug)]
-struct VerifiedLockfiles {
-    live_rows: Vec<LockfileRow>,
-    stale_keys: Vec<(String, String)>,
-    unreadable_reasons: BTreeMap<String, String>,
+pub(crate) struct VerifiedLockfiles {
+    pub(crate) live_rows: Vec<LockfileRow>,
+    pub(crate) stale_keys: Vec<(String, String)>,
+    pub(crate) unreadable_reasons: BTreeMap<String, String>,
 }
 
 fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
+    verify_lockfile_roots_impl(cat, None)
+}
+
+pub(crate) fn verify_lockfile_roots_with_collector(
+    cat: &Catalog,
+    warnings: &crate::diag::WarningCollector,
+) -> Result<VerifiedLockfiles> {
+    verify_lockfile_roots_impl(cat, Some(warnings))
+}
+
+fn verify_lockfile_roots_impl(
+    cat: &Catalog,
+    warnings: Option<&crate::diag::WarningCollector>,
+) -> Result<VerifiedLockfiles> {
+    let record_warning = |w: crate::diag::LoomWarning| {
+        if let Some(c) = warnings {
+            c.push(w);
+        } else {
+            crate::diag::emit_warning(w);
+        }
+    };
     let mut rows = Vec::new();
     {
         let mut stmt = cat
@@ -737,7 +762,7 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
             Err(e) => {
                 // Transient I/O error (e.g. unmounted external drive) -> retain conservatively!
                 let reason = e.to_string();
-                crate::diag::emit_warning(crate::diag::LoomWarning::UnreadableLockfile {
+                record_warning(crate::diag::LoomWarning::UnreadableLockfile {
                     path: p.to_path_buf(),
                     reason: reason.clone(),
                 });
@@ -761,7 +786,7 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
                 }
                 Ok(lf) => {
                     let reason = format!("unsupported lockfile schema version {}", lf.schema);
-                    crate::diag::emit_warning(crate::diag::LoomWarning::CorruptLockfile {
+                    record_warning(crate::diag::LoomWarning::CorruptLockfile {
                         path: p.to_path_buf(),
                         reason: reason.clone(),
                     });
@@ -770,7 +795,7 @@ fn verify_lockfile_roots_on_disk(cat: &Catalog) -> Result<VerifiedLockfiles> {
                 }
                 Err(e) => {
                     let reason = e.to_string();
-                    crate::diag::emit_warning(crate::diag::LoomWarning::CorruptLockfile {
+                    record_warning(crate::diag::LoomWarning::CorruptLockfile {
                         path: p.to_path_buf(),
                         reason: reason.clone(),
                     });
@@ -831,36 +856,43 @@ pub fn gc_three_tier(paths: &StorePaths, opts: GcOptions) -> Result<ExtendedGcRe
     if opts.dry_run {
         // Strictly non-creating inspection: never create store directories, lock files,
         // or SQLite files during `--dry-run`.
-        let _lock = paths.try_acquire_shared_existing()?;
         let cfg = LoomConfig::load_for_store(&paths.root)?;
         let budget = if opts.prune_cache {
             0
         } else {
             opts.cache_budget_override.unwrap_or(cfg.cache_budget_bytes)
         };
-        let Some(mut cat) = Catalog::open_readonly_consistent(&paths.catalog_path)? else {
-            if paths.exists_on_disk() {
-                return Err(LoomError::Catalog(format!(
-                    "store at `{}` is missing `catalog.sqlite`; run `loom catalog rebuild`",
-                    paths.root.display()
-                )));
+        match crate::catalog::open_store_readonly(paths)? {
+            crate::catalog::StoreOpenState::Absent => {
+                return Ok(ExtendedGcReport {
+                    base: GcReport {
+                        dry_run: true,
+                        ..GcReport::default()
+                    },
+                    tier1_roots: 0,
+                    tier2_live_lockfiles: 0,
+                    stale_lockfile_rows_pruned: 0,
+                    tier3_band_a_evicted: 0,
+                    tier3_band_b_evicted: 0,
+                    tier3_retained: 0,
+                    evictable_bytes_before: 0,
+                    evictable_bytes_after: 0,
+                    budget_bytes: budget,
+                    catalog_chunks_removed: 0,
+                    catalog_bytes_freed: 0,
+                    orphan_chunks_removed: 0,
+                    orphan_bytes_freed: 0,
+                });
             }
-            return Ok(ExtendedGcReport {
-                base: GcReport::default(),
-                tier1_roots: 0,
-                tier2_live_lockfiles: 0,
-                stale_lockfile_rows_pruned: 0,
-                tier3_band_a_evicted: 0,
-                tier3_band_b_evicted: 0,
-                tier3_retained: 0,
-                evictable_bytes_before: 0,
-                evictable_bytes_after: 0,
-                budget_bytes: budget,
-            });
-        };
-        let blob_store =
-            LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
-        return run_three_tier_gc_locked(paths, &mut cat, &blob_store, &opts);
+            crate::catalog::StoreOpenState::Ready(mut ro) => {
+                let blob_store = LooseBlobStore::open_readonly(
+                    paths.chunks_dir.clone(),
+                    paths.tmp_dir.clone(),
+                );
+                return run_three_tier_gc_locked(paths, &mut ro.catalog, &blob_store, &opts);
+            }
+            other => return Err(other.into_error(paths).unwrap()),
+        }
     }
 
     let lock = paths.acquire_exclusive()?;
@@ -1262,17 +1294,45 @@ pub(crate) fn run_three_tier_gc_locked(
         }
     }
 
+    let mut all_catalog_chunks: HashSet<ChunkDigest> = HashSet::new();
+    {
+        let mut stmt = cat
+            .conn()
+            .prepare("SELECT DISTINCT chunk_digest FROM map_chunks")
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        for r in stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(|e| LoomError::Catalog(e.to_string()))?
+        {
+            let cd: [u8; 32] = r
+                .map_err(|e| LoomError::Catalog(e.to_string()))?
+                .try_into()
+                .map_err(|_| LoomError::Catalog("corrupt chunk_digest in map_chunks".to_owned()))?;
+            all_catalog_chunks.insert(ChunkDigest(cd));
+        }
+    }
+
     let dead_chunks: Vec<ChunkDigest> = blob_store
         .list_all()?
         .into_iter()
         .filter(|cd| !reachable_chunks.contains(cd))
         .collect();
     let mut bytes_freed: u64 = 0;
+    let mut catalog_chunks_removed: usize = 0;
+    let mut catalog_bytes_freed: u64 = 0;
+    let mut orphan_chunks_removed: usize = 0;
+    let mut orphan_bytes_freed: u64 = 0;
     for cd in &dead_chunks {
         let hex = cd.to_hex();
         let p = paths.chunks_dir.join(&hex[..2]).join(&hex);
-        if let Ok(m) = fs::metadata(&p) {
-            bytes_freed += m.len();
+        let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        bytes_freed += len;
+        if all_catalog_chunks.contains(cd) {
+            catalog_chunks_removed += 1;
+            catalog_bytes_freed += len;
+        } else {
+            orphan_chunks_removed += 1;
+            orphan_bytes_freed += len;
         }
     }
 
@@ -1370,6 +1430,10 @@ pub(crate) fn run_three_tier_gc_locked(
         evictable_bytes_before,
         evictable_bytes_after: evictable_bytes_now,
         budget_bytes: budget,
+        catalog_chunks_removed,
+        catalog_bytes_freed,
+        orphan_chunks_removed,
+        orphan_bytes_freed,
     })
 }
 

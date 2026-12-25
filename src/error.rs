@@ -1,5 +1,46 @@
 use std::path::PathBuf;
+
+use miette::Diagnostic;
+use serde::Serialize;
 use thiserror::Error;
+
+/// Coarse error category aligned with Loom's four-value CLI exit-code table (RFC 0005 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    General,
+    Io,
+    PolicyRefusal,
+    Integrity,
+    Compatibility,
+    AmbiguousRecovery,
+}
+
+/// Structured error payload serialized inside `--json` envelopes (`schema_version = 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ErrorDetail {
+    /// Stable diagnostic code matching `LoomError`'s `miette::Diagnostic` code.
+    pub code: String,
+    /// Coarse category aligned with CLI exit codes.
+    pub category: ErrorCategory,
+    /// Human-readable error message (`Display` of `LoomError`).
+    pub message: String,
+    /// Optional actionable next step (`Diagnostic::help`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// Affected local path, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Affected artifact or pin name, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    /// Affected sync operation UUID, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_uuid: Option<String>,
+    /// Store open state when the error originated while opening the store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_state: Option<String>,
+}
 
 #[derive(Debug, Error, miette::Diagnostic)]
 pub enum LoomError {
@@ -81,6 +122,50 @@ pub enum LoomError {
     #[error("store catalog database error: {0}")]
     #[diagnostic(code(loom::catalog::db))]
     Catalog(String),
+
+    #[error("store catalog integrity error: {0}")]
+    #[diagnostic(
+        code(loom::integrity::catalog_index),
+        help("Run `loom catalog rebuild` to reconstruct `catalog.sqlite` from `snapshots/*.meta` and `journal/*.loom-journal`.")
+    )]
+    CatalogIntegrity(String),
+
+    #[error("store at `{root}` is incomplete: {reason}")]
+    #[diagnostic(
+        code(loom::store::incomplete),
+        help("Run `loom catalog rebuild` to reconstruct `catalog.sqlite` from `snapshots/*.meta` and `journal/*.loom-journal`.")
+    )]
+    StoreIncomplete { root: PathBuf, reason: String },
+
+    #[error("store catalog schema version {found} is newer than version {supported} supported by loom {binary_version}{}", binary_path.as_ref().map(|p| format!(" (`{}`)", p.display())).unwrap_or_default())]
+    #[diagnostic(
+        code(loom::store::schema_too_new),
+        help("Upgrade `loom` to a newer version that supports this store schema.")
+    )]
+    StoreSchemaTooNew {
+        found: i32,
+        supported: i32,
+        binary_version: String,
+        binary_path: Option<PathBuf>,
+    },
+
+    #[error("catalog `{catalog_path}` is on a read-only mount with an uncheckpointed WAL file (`{wal_path}`, {wal_bytes} bytes)")]
+    #[diagnostic(
+        code(loom::store::readonly_wal),
+        help("Checkpoint the store on a writable mount before reading it from a read-only mount.")
+    )]
+    StoreReadOnlyWal {
+        catalog_path: PathBuf,
+        wal_path: PathBuf,
+        wal_bytes: u64,
+    },
+
+    #[error("`--json` is not supported for `loom {command}` in schema_version 1")]
+    #[diagnostic(
+        code(loom::cli::json_unsupported),
+        help("`--json` is supported for `status` (`cache`), `verify`, `gc`, `recover`, and `unpin`.")
+    )]
+    JsonUnsupported { command: String },
 
     #[error("unindexed snapshot metadata file found on disk: `{path}`")]
     #[diagnostic(
@@ -184,6 +269,139 @@ pub enum LoomError {
     #[error("I/O error: {0}")]
     #[diagnostic(code(loom::io))]
     Io(#[from] std::io::Error),
+}
+
+impl LoomError {
+    /// Four-value CLI exit code shared across human and `--json` modes (RFC 0005 §6):
+    /// - `1`: general, I/O, or incomplete store error
+    /// - `2`: policy, integrity, or compatibility refusal
+    /// - `3`: ambiguous sync recovery (State 4)
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            LoomError::AmbiguousRecovery { .. } => 3,
+            LoomError::LockfileDrift { .. }
+            | LoomError::OfflineMiss { .. }
+            | LoomError::AmbiguousRef { .. }
+            | LoomError::PlatformIncompatible { .. }
+            | LoomError::ArchiveViolation { .. }
+            | LoomError::SyncPrecondition { .. }
+            | LoomError::Projection { .. }
+            | LoomError::BareSymlinkCheckout { .. }
+            | LoomError::SymlinkInvalid { .. }
+            | LoomError::DigestMismatch { .. }
+            | LoomError::BlobNotFound(_)
+            | LoomError::Wire(_)
+            | LoomError::CatalogIntegrity(_)
+            | LoomError::StoreSchemaTooNew { .. }
+            | LoomError::StoreReadOnlyWal { .. }
+            | LoomError::JsonUnsupported { .. } => 2,
+            LoomError::Io(_)
+            | LoomError::Network { .. }
+            | LoomError::NotFound(_)
+            | LoomError::Catalog(_)
+            | LoomError::StoreIncomplete { .. }
+            | LoomError::UnindexedMeta { .. }
+            | LoomError::InvalidIdentifier { .. }
+            | LoomError::InvalidRef { .. }
+            | LoomError::RecipeInvalid { .. }
+            | LoomError::TargetExists { .. }
+            | LoomError::InsufficientSpace { .. }
+            | LoomError::QuiescenceViolation { .. }
+            | LoomError::PinAlreadyExists { .. }
+            | LoomError::InjectedCrash(_) => 1,
+        }
+    }
+
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            LoomError::AmbiguousRecovery { .. } => ErrorCategory::AmbiguousRecovery,
+            LoomError::Io(_) => ErrorCategory::Io,
+            LoomError::DigestMismatch { .. }
+            | LoomError::BlobNotFound(_)
+            | LoomError::Wire(_)
+            | LoomError::CatalogIntegrity(_) => ErrorCategory::Integrity,
+            LoomError::StoreSchemaTooNew { .. } | LoomError::StoreReadOnlyWal { .. } => {
+                ErrorCategory::Compatibility
+            }
+            LoomError::LockfileDrift { .. }
+            | LoomError::OfflineMiss { .. }
+            | LoomError::AmbiguousRef { .. }
+            | LoomError::PlatformIncompatible { .. }
+            | LoomError::ArchiveViolation { .. }
+            | LoomError::SyncPrecondition { .. }
+            | LoomError::Projection { .. }
+            | LoomError::BareSymlinkCheckout { .. }
+            | LoomError::SymlinkInvalid { .. }
+            | LoomError::JsonUnsupported { .. } => ErrorCategory::PolicyRefusal,
+            LoomError::Network { .. }
+            | LoomError::NotFound(_)
+            | LoomError::Catalog(_)
+            | LoomError::StoreIncomplete { .. }
+            | LoomError::UnindexedMeta { .. }
+            | LoomError::InvalidIdentifier { .. }
+            | LoomError::InvalidRef { .. }
+            | LoomError::RecipeInvalid { .. }
+            | LoomError::TargetExists { .. }
+            | LoomError::InsufficientSpace { .. }
+            | LoomError::QuiescenceViolation { .. }
+            | LoomError::PinAlreadyExists { .. }
+            | LoomError::InjectedCrash(_) => ErrorCategory::General,
+        }
+    }
+
+    pub fn to_error_detail(&self) -> ErrorDetail {
+        let code = self
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "loom::error".to_owned());
+        let help = self.help().map(|h| h.to_string());
+        let path = match self {
+            LoomError::SymlinkInvalid { path, .. }
+            | LoomError::Projection { path, .. }
+            | LoomError::BareSymlinkCheckout { path } => Some(path.clone()),
+            LoomError::TargetExists { path }
+            | LoomError::UnindexedMeta { path }
+            | LoomError::SyncPrecondition { path, .. }
+            | LoomError::QuiescenceViolation { path, .. }
+            | LoomError::InsufficientSpace { path, .. }
+            | LoomError::RecipeInvalid { path, .. }
+            | LoomError::LockfileDrift { path, .. } => Some(path.to_string_lossy().into_owned()),
+            LoomError::StoreIncomplete { root, .. } => Some(root.to_string_lossy().into_owned()),
+            LoomError::StoreReadOnlyWal { catalog_path, .. } => {
+                Some(catalog_path.to_string_lossy().into_owned())
+            }
+            _ => None,
+        };
+        let artifact = match self {
+            LoomError::AmbiguousRef { name }
+            | LoomError::PinAlreadyExists { name }
+            | LoomError::OfflineMiss { name } => Some(name.clone()),
+            LoomError::PlatformIncompatible { artifact, .. } => Some(artifact.clone()),
+            _ => None,
+        };
+        let op_uuid = match self {
+            LoomError::AmbiguousRecovery { op_uuid, .. } => Some(op_uuid.clone()),
+            _ => None,
+        };
+        let store_state = match self {
+            LoomError::StoreIncomplete { .. } => Some("incomplete".to_owned()),
+            LoomError::StoreSchemaTooNew { .. } | LoomError::StoreReadOnlyWal { .. } => {
+                Some("incompatible".to_owned())
+            }
+            _ => None,
+        };
+
+        ErrorDetail {
+            code,
+            category: self.category(),
+            message: self.to_string(),
+            help,
+            path,
+            artifact,
+            op_uuid,
+            store_state,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, LoomError>;

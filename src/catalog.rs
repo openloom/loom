@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
 
 use crate::blob::{BlobStore, LooseBlobStore};
 use crate::error::{LoomError, Result};
@@ -169,19 +170,248 @@ pub struct PinRow {
 pub struct Catalog {
     conn: Connection,
     readonly: bool,
+    schema_version: i32,
+}
+
+/// How a read-only catalog connection was opened (RFC 0005 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogReadMode {
+    /// Opened with `SQLITE_OPEN_READ_ONLY`; committed-but-uncheckpointed WAL
+    /// frames are visible.
+    LiveWal,
+    /// Opened with `file:<escaped>?immutable=1` on a read-only mount after
+    /// verifying that no non-empty `catalog.sqlite-wal` exists.
+    ImmutableNoWal,
+}
+
+/// Read-only store handle holding an optional existing shared flock.
+pub struct ReadOnlyStore {
+    pub paths: StorePaths,
+    pub catalog: Catalog,
+    pub schema_version: i32,
+    pub open_mode: CatalogReadMode,
+    _shared_lock: Option<SharedLock>,
+}
+
+/// Exhaustive, strictly non-creating classification of a Loom store directory (RFC 0005 §1).
+pub enum StoreOpenState {
+    /// No Loom store files (`catalog.sqlite`, `lock`, `chunks/`, `snapshots/`,
+    /// `journal/`) exist at `paths.root`.
+    Absent,
+    /// Some store state exists on disk, but `catalog.sqlite` is missing.
+    IncompleteMissingCatalog { present_entries: Vec<String> },
+    /// `catalog.sqlite` exists, but `PRAGMA user_version` is `0`.
+    UninitializedSchema,
+    /// `catalog.sqlite` has `PRAGMA user_version > SCHEMA_USER_VERSION`.
+    NewerSchemaVersion {
+        found: i32,
+        supported: i32,
+        binary_version: String,
+        binary_path: Option<PathBuf>,
+    },
+    /// `catalog.sqlite` could only be opened in immutable mode, and a non-empty
+    /// `catalog.sqlite-wal` file is present on disk.
+    ReadOnlyUncheckpointedWal { wal_path: PathBuf, wal_bytes: u64 },
+    /// Catalog opened cleanly at a supported schema version.
+    Ready(Box<ReadOnlyStore>),
+}
+
+impl StoreOpenState {
+    /// Stable RFC 0005 `store.state` and `store.state_detail` strings.
+    pub fn state_strings(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            StoreOpenState::Absent => ("absent", None),
+            StoreOpenState::IncompleteMissingCatalog { .. } => {
+                ("incomplete", Some("missing_catalog"))
+            }
+            StoreOpenState::UninitializedSchema => ("incomplete", Some("uninitialized_schema")),
+            StoreOpenState::NewerSchemaVersion { .. } => {
+                ("incompatible", Some("newer_schema_version"))
+            }
+            StoreOpenState::ReadOnlyUncheckpointedWal { .. } => {
+                ("incompatible", Some("readonly_uncheckpointed_wal"))
+            }
+            StoreOpenState::Ready(_) => ("ready", None),
+        }
+    }
+
+    /// Convert a non-`Ready`, non-`Absent` open state into its canonical typed [`LoomError`].
+    pub fn into_error(&self, paths: &StorePaths) -> Option<LoomError> {
+        match self {
+            StoreOpenState::Absent | StoreOpenState::Ready(_) => None,
+            StoreOpenState::IncompleteMissingCatalog { present_entries } => {
+                Some(LoomError::StoreIncomplete {
+                    root: paths.root.clone(),
+                    reason: format!(
+                        "missing `catalog.sqlite` (found: {})",
+                        present_entries.join(", ")
+                    ),
+                })
+            }
+            StoreOpenState::UninitializedSchema => Some(LoomError::StoreIncomplete {
+                root: paths.root.clone(),
+                reason: "`catalog.sqlite` exists but is uninitialized (schema version 0)".to_owned(),
+            }),
+            StoreOpenState::NewerSchemaVersion {
+                found,
+                supported,
+                binary_version,
+                binary_path,
+            } => Some(LoomError::StoreSchemaTooNew {
+                found: *found,
+                supported: *supported,
+                binary_version: binary_version.clone(),
+                binary_path: binary_path.clone(),
+            }),
+            StoreOpenState::ReadOnlyUncheckpointedWal {
+                wal_path,
+                wal_bytes,
+            } => Some(LoomError::StoreReadOnlyWal {
+                catalog_path: paths.catalog_path.clone(),
+                wal_path: wal_path.clone(),
+                wal_bytes: *wal_bytes,
+            }),
+        }
+    }
 }
 
 fn check_schema_version_compatible(ver: i32) -> Result<()> {
     if ver > SCHEMA_USER_VERSION {
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "loom".to_owned());
-        return Err(LoomError::Catalog(format!(
-            "catalog schema version {ver} is newer than version {SCHEMA_USER_VERSION} supported by loom {} (`{exe}`); upgrade `loom` to open this store",
-            env!("CARGO_PKG_VERSION")
-        )));
+        return Err(LoomError::StoreSchemaTooNew {
+            found: ver,
+            supported: SCHEMA_USER_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+            binary_path: std::env::current_exe().ok(),
+        });
     }
     Ok(())
+}
+
+fn wal_path_for(catalog_path: &Path) -> PathBuf {
+    let mut os = catalog_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// Check whether `catalog.sqlite-wal` exists and is non-empty without losing non-UTF-8
+/// path bytes or failing open on `fs::metadata` errors (other than `NotFound`).
+fn check_non_empty_wal(catalog_path: &Path) -> Result<Option<(PathBuf, u64)>> {
+    let wal_path = wal_path_for(catalog_path);
+    match fs::metadata(&wal_path) {
+        Ok(m) if m.len() > 0 => Ok(Some((wal_path, m.len()))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(LoomError::Io(e)),
+    }
+}
+
+/// Strictly non-creating read-only store open (RFC 0005 §1).
+///
+/// Never creates directories, `lock`, `catalog.sqlite`, or WAL files, never upgrades
+/// locks, and never runs startup recovery.
+pub fn open_store_readonly(paths: &StorePaths) -> Result<StoreOpenState> {
+    let mut present_entries = Vec::new();
+    for (label, path) in [
+        ("catalog.sqlite", &paths.catalog_path),
+        ("lock", &paths.lock_path),
+        ("chunks/", &paths.chunks_dir),
+        ("snapshots/", &paths.snapshots_dir),
+        ("journal/", &paths.journal_dir),
+    ] {
+        if path.exists() {
+            present_entries.push(label.to_owned());
+        }
+    }
+
+    if present_entries.is_empty() {
+        return Ok(StoreOpenState::Absent);
+    }
+
+    let shared_lock = paths.try_acquire_shared_existing()?;
+
+    if !paths.catalog_path.exists() {
+        return Ok(StoreOpenState::IncompleteMissingCatalog { present_entries });
+    }
+
+    let is_readonly_open_err = |e: &rusqlite::Error| {
+        matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+        )
+    };
+
+    let classify_version = |ver: i32,
+                            conn: Connection,
+                            open_mode: CatalogReadMode,
+                            shared_lock: Option<SharedLock>|
+     -> StoreOpenState {
+        if ver > SCHEMA_USER_VERSION {
+            return StoreOpenState::NewerSchemaVersion {
+                found: ver,
+                supported: SCHEMA_USER_VERSION,
+                binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+                binary_path: std::env::current_exe().ok(),
+            };
+        }
+        if ver == 0 {
+            return StoreOpenState::UninitializedSchema;
+        }
+        StoreOpenState::Ready(Box::new(ReadOnlyStore {
+            paths: paths.clone(),
+            catalog: Catalog {
+                conn,
+                readonly: true,
+                schema_version: ver,
+            },
+            schema_version: ver,
+            open_mode,
+            _shared_lock: shared_lock,
+        }))
+    };
+
+    let try_immutable = |shared_lock: Option<SharedLock>| -> Result<StoreOpenState> {
+        if let Some((wal_path, wal_bytes)) = check_non_empty_wal(&paths.catalog_path)? {
+            return Ok(StoreOpenState::ReadOnlyUncheckpointedWal {
+                wal_path,
+                wal_bytes,
+            });
+        }
+        let escaped = escape_sqlite_uri_path(&paths.catalog_path);
+        let uri = format!("file:{escaped}?immutable=1");
+        let conn = Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+        Ok(classify_version(
+            ver,
+            conn,
+            CatalogReadMode::ImmutableNoWal,
+            shared_lock,
+        ))
+    };
+
+    match Connection::open_with_flags(&paths.catalog_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(c) => {
+            let _ = c.busy_timeout(Duration::from_millis(5000));
+            match c.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)) {
+                Ok(ver) => Ok(classify_version(
+                    ver,
+                    c,
+                    CatalogReadMode::LiveWal,
+                    shared_lock,
+                )),
+                Err(e) if is_readonly_open_err(&e) => try_immutable(shared_lock),
+                Err(e) => Err(LoomError::Catalog(e.to_string())),
+            }
+        }
+        Err(e) if is_readonly_open_err(&e) => try_immutable(shared_lock),
+        Err(e) => Err(LoomError::Catalog(e.to_string())),
+    }
 }
 
 impl Catalog {
@@ -203,6 +433,7 @@ impl Catalog {
         let mut cat = Self {
             conn,
             readonly: false,
+            schema_version: SCHEMA_USER_VERSION,
         };
         cat.init_or_check_schema()?;
         Ok(cat)
@@ -225,32 +456,29 @@ impl Catalog {
             )
         };
         let fallback_immutable = || -> Result<Self> {
-            let wal_path = PathBuf::from(format!("{}-wal", path.display()));
-            if let Ok(m) = fs::metadata(&wal_path)
-                && m.len() > 0
-            {
-                return Err(LoomError::Catalog(format!(
-                    "catalog `{}` is on a read-only directory with an uncheckpointed WAL file (`{}`); checkpoint on a writable mount before reading",
-                    path.display(),
-                    wal_path.display()
-                )));
+            if let Some((wal_path, wal_bytes)) = check_non_empty_wal(path)? {
+                return Err(LoomError::StoreReadOnlyWal {
+                    catalog_path: path.to_path_buf(),
+                    wal_path,
+                    wal_bytes,
+                });
             }
             Self::open_readonly(path)
         };
 
-        let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        let (conn, ver) = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(c) => {
                 let _ = c.busy_timeout(Duration::from_millis(5000));
                 match c.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)) {
                     Ok(ver) => {
                         check_schema_version_compatible(ver)?;
                         if ver == 0 {
-                            return Err(LoomError::Catalog(format!(
-                                "catalog `{}` exists but is uninitialized (schema version 0); run `loom catalog rebuild`",
-                                path.display()
-                            )));
+                            return Err(LoomError::StoreIncomplete {
+                                root: path.parent().unwrap_or(path).to_path_buf(),
+                                reason: "`catalog.sqlite` exists but is uninitialized (schema version 0)".to_owned(),
+                            });
                         }
-                        c
+                        (c, ver)
                     }
                     Err(e) if is_readonly_open_err(&e) => return Ok(Some(fallback_immutable()?)),
                     Err(e) => return Err(LoomError::Catalog(e.to_string())),
@@ -262,6 +490,7 @@ impl Catalog {
         Ok(Some(Self {
             conn,
             readonly: true,
+            schema_version: ver,
         }))
     }
 
@@ -278,19 +507,24 @@ impl Catalog {
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
         check_schema_version_compatible(ver)?;
         if ver == 0 {
-            return Err(LoomError::Catalog(format!(
-                "catalog `{}` exists but is uninitialized (schema version 0); run `loom catalog rebuild`",
-                path.display()
-            )));
+            return Err(LoomError::StoreIncomplete {
+                root: path.parent().unwrap_or(path).to_path_buf(),
+                reason: "`catalog.sqlite` exists but is uninitialized (schema version 0)".to_owned(),
+            });
         }
         Ok(Self {
             conn,
             readonly: true,
+            schema_version: ver,
         })
     }
 
     pub fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    pub fn schema_version(&self) -> i32 {
+        self.schema_version
     }
 
     fn init_or_check_schema(&mut self) -> Result<()> {
@@ -306,6 +540,9 @@ impl Catalog {
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_USER_VERSION};"))
                 .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            self.schema_version = SCHEMA_USER_VERSION;
+        } else {
+            self.schema_version = ver;
         }
         Ok(())
     }
@@ -1187,10 +1424,13 @@ fn insert_pin_tx(
 
 fn escape_sqlite_uri_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let normalized = raw
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&raw)
-        .replace('\\', "/");
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
     let mut out = String::with_capacity(normalized.len());
     for ch in normalized.chars() {
         match ch {
