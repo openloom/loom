@@ -5,10 +5,9 @@ description: How a portable directory digest lets independent worktrees share lo
 
 import LoomModelStory from '../../../components/LoomModelStory.astro';
 
-What should a build record so someone else can run it against the same SDK?
-A version number can hide a repackaged release. An archive checksum changes
-when someone recompresses identical files. Loom records the directory the
-compiler will actually see.
+Two archives labeled `llvm-19.1` can contain different headers. Recompress
+the same headers and the archive checksum changes. To identify the SDK a
+build used, Loom hashes the unpacked directory.
 
 <LoomModelStory />
 

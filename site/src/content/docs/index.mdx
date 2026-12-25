@@ -6,8 +6,8 @@ description: Check out independent copies of SDKs, test corpora, and archives fr
 import LoomModelStory from '../../components/LoomModelStory.astro';
 
 Edit a compiler header in `fix-codegen/` while a build runs in `main/`.
-The build still sees the original. Loom gives each worktree ordinary files
-and stores the chunks they have in common once in `~/.loom/store`.
+The build still sees the original. Each worktree gets ordinary, writable
+files. Loom keeps one copy of each distinct chunk in `~/.loom/store`.
 
 ## One compiler, two worktrees
 

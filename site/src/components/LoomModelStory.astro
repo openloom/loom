@@ -1,124 +1,122 @@
 ---
 const steps = ['Lock & hash', 'Check out & edit', 'Upgrade to 19.2', 'Clean up safely'];
+const paths = ['Store', 'main/', 'fix-codegen/'];
 const roots = [
-  ['pin:llvm-19.1', 'old'], ['main/loom.lock', 'old'],
-  ['fix-codegen/loom.lock', 'new'], ['old-download', 'cache'],
+  ['pin:llvm-19.1', 'old', '1 · Pin'], ['main/loom.lock', 'old', '2 · Lockfile'],
+  ['fix-codegen/loom.lock', 'new', '2 · Lockfile'], ['old-download', 'cache', '3 · Cache'],
+];
+const trees = [
+  ['old', 'a9f1…', 'LLVM 19.1'], ['new', 'c4d8…', 'LLVM 19.2'], ['cache', 'e782…', 'Old cache'],
 ];
 const buckets = [
-  ['original', '19.1 only', 1.3], ['shared', 'Both versions', 46.7 + 64 / 1024],
-  ['patch', '19.2 only', 1.3 + 2 / 1024], ['download', 'Cache only', 2],
+  { name: '19.1 only', owners: ['old'], size: 1.3 },
+  { name: 'Shared', owners: ['old', 'new'], size: 46.7 + 64 / 1024 },
+  { name: '19.2 only', owners: ['new'], size: 1.3 + 2 / 1024 },
+  { name: 'Cache', owners: ['cache'], size: 2 },
 ];
 ---
 
 <figure class="loom-story not-content" aria-label="LLVM in two worktrees">
   <div class="loom-steps" role="group" aria-label="Walkthrough step">
-    {steps.map((name, i) => <button type="button" data-step={i} aria-current={i === 0 ? 'step' : undefined}>{i + 1}. {name}</button>)}
+    {steps.map((name, i) => <button type="button" data-step={i} aria-current={i === 0 ? 'step' : undefined}><span>0{i + 1}</span> {name}</button>)}
   </div>
+
+  <svg class="loom-routes" aria-hidden="true">
+    <defs>
+      <marker id="loom-tip" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto">
+        <path d="M0 .25 6 3 0 5.75Z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g fill="none" stroke="currentColor" stroke-width="1.25" marker-end="url(#loom-tip)"></g>
+  </svg>
 
   <div data-scene>
-    <p class="loom-prompt"><code>loom lock</code> records the directory you’d get by unpacking the archive.</p>
-    <div class="loom-grid">
-      <section>
-        <h3>In Git</h3>
-        <div data-port="recipe" data-to="lock"><code>loom.toml</code><small>llvm-19.1.tar.zst</small></div>
-        <div data-port="lock" data-to="tree-title"><code>loom.lock</code><small><code>blake3:a9f1…</code></small></div>
-      </section>
-      <section>
-        <h3>Directory identity</h3>
-        <div data-port="tree">
-          <strong data-port="tree-title">Tree <code>a9f1…</code></strong>
-          <code data-port="bin" data-to="map">bin/</code>
-          <code>cc → bin/clang</code>
-          <code data-port="header" data-to="blob">limits.h</code>
-        </div>
-      </section>
-      <section>
-        <h3>Local storage</h3>
-        <div data-port="map"><strong>ChunkMap</strong><code>bin/clang</code><small>48 MiB · 96 FastCDC chunks</small></div>
-        <div data-port="blob"><strong>Single blob</strong><code>limits.h</code><small>64 KiB</small></div>
-      </section>
+    <p class="loom-prompt"><code>loom.toml</code> names the archive. <code>loom lock</code> records the digest of the directory inside.</p>
+    <div class="loom-directory">
+      <h3>In Git</h3><h3>Directory entries</h3><h3>Local storage</h3>
+      <div class="loom-recipe" data-to="lock"><code class="loom-ref">loom.toml</code><small>llvm-19.1.tar.zst</small></div>
+      <div class="loom-lock" data-port="lock" data-to="tree"><code class="loom-ref">loom.lock</code><small>blake3:a9f1…</small></div>
+      <span class="loom-boundary">Identity boundary</span>
+      <table data-port="tree" aria-label="Directory entries in name order">
+        <thead><tr><th colspan="3">Tree <code>a9f1…</code></th></tr></thead>
+        <tbody>
+          <tr data-to="map"><td>Tree</td><th scope="row"><code>bin/</code></th><td><code>7c12…</code></td></tr>
+          <tr><td>Link</td><th scope="row"><code>cc</code></th><td><code>→ bin/clang</code></td></tr>
+          <tr data-to="blob"><td>File</td><th scope="row"><code>limits.h</code></th><td><code>b6a7…</code></td></tr>
+        </tbody>
+      </table>
+      <div class="loom-object" data-port="map"><code>bin/clang</code><small>ChunkMap · 48 MiB</small><small>96 FastCDC chunks</small></div>
+      <div class="loom-object" data-port="blob"><code>limits.h</code><small>Single blob · 64 KiB</small></div>
     </div>
-    <p class="loom-result">Loom hashes entries in name order. The dashed line separates what the lockfile identifies from how this machine stores the bytes.</p>
+    <p class="loom-result">Loom hashes the entries in name order. Two machines can split <code>bin/clang</code> into different chunks and still agree on <code>a9f1…</code>.</p>
   </div>
 
   <div data-scene hidden>
-    <p class="loom-prompt"><code>loom checkout</code> writes Tree <code>a9f1…</code> into both worktrees. Follow <code>limits.h</code>.</p>
-    <div class="loom-options" role="group" aria-label="How the file is materialized">
-      <button type="button" data-mode="cow" aria-pressed="true">CoW clone</button>
-      <button type="button" data-mode="copy" aria-pressed="false">Verified copy</button>
-      <button type="button" data-mode="hardlink" aria-pressed="false">Hardlink (rejected)</button>
-      <label><input type="checkbox" data-edit /> Edit <code>limits.h</code> in <code>fix-codegen/</code></label>
+    <p class="loom-prompt"><code>loom checkout</code> writes <code>a9f1…</code> into both worktrees. Follow the same line of <code>limits.h</code> in all three files.</p>
+    <div class="loom-options">
+      <div role="group" aria-label="How the file is materialized">
+        <button type="button" data-mode="cow" aria-pressed="true">CoW clone</button>
+        <button type="button" data-mode="copy" aria-pressed="false">Verified copy</button>
+        <button type="button" data-mode="hardlink" aria-pressed="false">Hardlink (rejected)</button>
+      </div>
+      <label><input type="checkbox" data-edit /> Edit <code>fix-codegen/</code></label>
     </div>
-    <div class="loom-grid">
-      <section>
-        <h3>Paths to limits.h</h3>
-        <div data-port="store" data-to="inode0">Store blob <code>b6a7…</code><small></small></div>
-        <div data-port="main"><code>main/<wbr/>.tools/llvm</code><small></small></div>
-        <div data-port="fix"><code>fix-codegen/<wbr/>.tools/llvm</code><small></small></div>
-      </section>
-      <section>
-        <h3>Files on disk</h3>
-        {[0,1,2].map(i => <div data-port={`inode${i}`}>Inode #{4091+i}<small/></div>)}
-      </section>
-      <section>
-        <h3>Physical extents</h3>
-        {[0,1,2].map(i => <div data-port={`extent${i}`}>Extent {i+1}<small/></div>)}
-      </section>
+    <div class="loom-files">
+      <h3>Paths</h3><h3>Inodes</h3><h3>Physical blocks · 4 KiB each</h3>
+      {paths.map((name, i) => <div class="loom-file">
+        <div data-to={`inode${i}`}><code class="loom-ref">{name}</code><small><code>#define MAX <b></b></code></small></div>
+        <div data-port={`inode${i}`} data-to={`disk${i}`}><code data-inode></code><small data-permission></small></div>
+        <div data-port={`disk${i}`}><div class="loom-blocks" aria-hidden="true">{Array.from({length: 16}, () => <i></i>)}</div><small data-address></small></div>
+      </div>)}
     </div>
     <p class="loom-result" aria-live="polite"></p>
   </div>
 
   <div data-scene hidden>
-    <p class="loom-prompt">Only <code>fix-codegen/</code> upgrades to LLVM 19.2. Insert 2 KiB into <code>bin/clang</code>.</p>
-    <div class="loom-options" role="group" aria-label="Chunk boundaries">
-      <button type="button" data-mode="fast" aria-pressed="true">FastCDC</button>
-      <button type="button" data-mode="fixed" aria-pressed="false">Fixed-size</button>
+    <p class="loom-prompt">Only <code>fix-codegen/</code> upgrades to LLVM 19.2. Insert 2 KiB into <code>bin/clang</code> and compare how much of the original 48 MiB each method reuses.</p>
+    <div class="loom-versions">
+      <h3>Worktrees</h3><h3>Directory</h3><h3>Shared blob</h3>
+      {trees.slice(0, 2).map(([id, digest], i) => <>
+        <code class="loom-ref" data-to={id}>{roots[i+1][0]}</code>
+        <div class="loom-digest" data-port={id} data-to="shared">Tree <code>{digest}</code></div>
+      </>)}
+      <div data-port="shared"><code>limits.h</code><small>b6a7… · 64 KiB</small></div>
+    </div>
+    <div class="loom-options">
+      <div role="group" aria-label="Chunk boundaries">
+        <button type="button" data-mode="fast" aria-pressed="true">FastCDC</button>
+        <button type="button" data-mode="fixed" aria-pressed="false">Fixed-size</button>
+      </div>
       <label>Insert at <input type="range" min="1" max="46" value="16" data-position /><output></output></label>
     </div>
-    <div class="loom-grid">
-      <section>
-        <h3>Worktrees</h3>
-        <div data-port="main" data-to="old"><code>main/loom.lock</code><small>llvm-19.1</small></div>
-        <div data-port="fix" data-to="new"><code>fix-codegen/<wbr/>loom.lock</code><small>llvm-19.2</small></div>
-      </section>
-      <section>
-        <h3>Directory identity</h3>
-        {['old','new'].map((id, i) => <div class="loom-tree">
-          <strong data-port={id}>Tree <code>{i ? 'c4d8…' : 'a9f1…'}</code></strong>
-          {i === 0 && <code data-port="clang0" data-to="map0">bin/clang</code>}
-          <code data-port={`header${i}`} data-to="blob">limits.h</code>
-          {i === 1 && <code data-port="clang1" data-to="map1">bin/clang</code>}
-        </div>)}
-      </section>
-      <section>
-        <h3>Local storage</h3>
-        <div data-port="map0">Clang 19.1<div class="loom-chunks" aria-hidden="true"></div><small>48 MiB original</small></div>
-        <div data-port="blob"><code>limits.h</code><small>One shared blob</small></div>
-        <div data-port="map1">Clang 19.2<div class="loom-chunks" aria-hidden="true"></div><small></small></div>
-      </section>
+    <div class="loom-streams">
+      {['19.1', '19.2'].map((version, i) => <div class="loom-track">
+        <code>clang {version}</code>
+        <div class="loom-stream" aria-hidden="true"></div>
+        {i === 0 && <div class="loom-insertion"><span>+2 KiB</span></div>}
+      </div>)}
+      <div class="loom-scale" aria-hidden="true">{[0, 12, 24, 36, 48].map(n => <span>{n} MiB</span>)}</div>
+      <div class="loom-key"><span data-reuse></span><span data-added></span></div>
     </div>
     <p class="loom-result" aria-live="polite"></p>
   </div>
 
   <div data-scene hidden>
-    <p class="loom-prompt">Uncheck a root to preview <code>loom gc</code>. A chunk becomes eligible when its last path from a checked root disappears.</p>
-    <div class="loom-grid">
-      <section>
-        <h3>Keep these roots</h3>
-        {roots.map(([name, tree], i) => <label data-port={`root${i}`} data-to={tree}>
-          <input type="checkbox" checked /><code>{name}</code>
-        </label>)}
-      </section>
-      <section>
-        <h3>Reachable trees</h3>
-        <div data-port="old" data-to="original shared">Tree <code>a9f1…</code><small>llvm-19.1</small></div>
-        <div data-port="new" data-to="shared patch">Tree <code>c4d8…</code><small>llvm-19.2</small></div>
-        <div data-port="cache" data-to="download">Cached tree<small>Older release</small></div>
-      </section>
-      <section>
-        <h3>FastCDC store</h3>
-        {buckets.map(([id, name, size]) => <div data-port={id} data-size={size}>{name}<small/></div>)}
-      </section>
+    <p class="loom-prompt">Which bytes could <code>loom gc</code> reclaim? Drop the pin or a lockfile, or evict the download under the cache budget.</p>
+    <div class="loom-retention">
+      <h3>Retention tier</h3><h3>Tree</h3><h3>Stored bytes</h3>
+      {roots.map(([name, tree, tier]) => <label data-to={tree}>
+        <input type="checkbox" checked value={tree} />
+        <span><small>Tier {tier}</small><code>{name}</code></span>
+      </label>)}
+      {trees.map(([id, digest, name]) => <div data-port={id} data-tree={id}
+        data-to={buckets.flatMap(({owners}, i) => owners.includes(id) ? [`pool${i}`] : []).join(' ')}>
+        <code>{digest}</code><small>{name}</small>
+      </div>)}
+      {buckets.map(({name, owners, size}, i) => <div data-port={`pool${i}`} data-owners={owners.join(' ')} data-size={size}>
+        <div><span>{name}</span><small>{size.toFixed(1)} MiB</small><small data-status></small></div>
+        <div class="loom-volume"><i style={{width: `${size / buckets[1].size * 100}%`}}></i></div>
+      </div>)}
     </div>
     <p class="loom-result" aria-live="polite"></p>
   </div>
@@ -129,121 +127,79 @@ const buckets = [
 </figure>
 
 <script>
-  function connect(grid: HTMLElement, overlay: SVGSVGElement) {
-    const bounds = grid.getBoundingClientRect();
-    if (!bounds.width) return;
-    const sections = grid.querySelectorAll('section');
-    const stacked = sections[0].offsetLeft === sections[1].offsetLeft;
-    const ports = [...grid.querySelectorAll<HTMLElement>('[data-port]')].filter(p => !p.hidden);
-    const edges = ports.flatMap(from => (from.dataset.to?.split(' ') ?? []).map(id => ({
-      from, to: ports.find(p => p.dataset.port === id)!,
-    })));
-    // Spread converging edges along the visible side instead of overprinting arrowheads.
-    function anchor(index: number, end: 'from' | 'to') {
-      const node = edges[index][end];
-      const siblings = edges.filter(edge => edge[end] === node);
-      const fraction = (siblings.indexOf(edges[index]) + 1) / (siblings.length + 1);
-      const rect = node.getBoundingClientRect();
-      return { left: rect.left - bounds.left, right: rect.right - bounds.left,
-        top: rect.top - bounds.top, bottom: rect.bottom - bounds.top,
-        y: rect.top - bounds.top + rect.height * fraction };
-    }
-    overlay.replaceChildren(...edges.map(({from, to}, index) => {
-      const a = anchor(index, 'from');
-      const b = anchor(index, 'to');
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      let d: string;
-      if (from.closest('section') === to.closest('section')) {
-        const x = (a.left + a.right) / 2;
-        d = `M${x} ${a.bottom + 6}V${b.top}m-4 -6l4 6 4 -6`;
-      } else if (stacked) {
-        // Each pair of stacked columns gets its own outside gutter.
-        const left = from.closest('section') === sections[0];
-        const dir = left ? -1 : 1;
-        const x = left ? a.left : a.right;
-        const end = left ? b.left : b.right;
-        const lane = x + dir * (15 + (index % 5) * 4);
-        d = `M${x + dir * 6} ${a.y}H${lane}V${b.y}H${end}m${dir*6} -4l${-dir*6} 4 ${dir*6} 4`;
-      } else {
-        const mid = (a.right + b.left) / 2;
-        d = `M${a.right + 6} ${a.y}C${mid} ${a.y} ${mid} ${b.y} ${b.left-7} ${b.y}H${b.left}m-6 -4l6 4 -6 4`;
-      }
-      path.setAttribute('d', d);
-      if (from.dataset.active === 'false') path.classList.add('inactive');
-      return path;
-    }));
-  }
-
   function checkout(scene: HTMLElement, mode: string) {
     const edited = scene.querySelector<HTMLInputElement>('[data-edit]')!.checked;
     const linked = mode === 'hardlink';
     const copy = mode === 'copy';
-    const port = (id: string) => scene.querySelector<HTMLElement>(`[data-port="${id}"]`)!;
-    const owners: string[][] = [[], [], []];
-    ['store', 'main', 'fix'].forEach((name, i) => {
-      const file = port(name);
-      const inode = port(`inode${i}`);
-      const extent = copy ? i : !linked && edited && i === 2 ? 1 : 0;
-      owners[extent].push(['Store', 'main', 'fix-codegen'][i]);
-      file.dataset.to = `inode${linked ? 0 : i}`;
-      file.querySelector('small')!.textContent = `#define MAX ${edited && (linked || i === 2) ? 999 : 320}`;
-      file.classList.toggle('corrupt', linked && edited && i !== 2);
-      inode.hidden = linked && i !== 0;
-      inode.dataset.to = `extent${extent}`;
-      inode.querySelector('small')!.textContent = linked ? 'All three paths' : i === 0 ? 'Read-only' : 'Writable';
+    scene.querySelectorAll<HTMLElement>('.loom-file').forEach((row, i) => {
+      row.querySelector<HTMLElement>('[data-to]')!.dataset.to = `inode${linked ? 1 : i}`;
+      row.querySelectorAll<HTMLElement>('[data-port]').forEach(port => port.hidden = linked && i !== 1);
+      const changed = edited && (linked || i === 2);
+      const start = copy ? 16 * i : 0;
+      row.classList.toggle('changed', changed);
+      row.classList.toggle('corrupt', linked && edited);
+      row.querySelector('b')!.textContent = changed ? '999' : '320';
+      row.querySelector('[data-inode]')!.textContent = `#${linked ? 4091 : 4091 + i}`;
+      row.querySelector('[data-permission]')!.textContent = linked ? 'One file' : i === 0 ? 'Read-only' : 'Writable';
+      row.querySelector('[data-address]')!.textContent = changed && mode === 'cow' ? 'Blocks 0–5 · 16 · 7–15' : `Blocks ${start}–${start + 15}`;
     });
-    owners.forEach((names, i) => {
-      const extent = port(`extent${i}`);
-      extent.hidden = !names.length;
-      extent.querySelector('small')!.textContent = names.join(' + ');
-      extent.classList.toggle('corrupt', linked && edited);
-    });
-    return linked ? edited ? 'The in-place edit changed main and corrupted the store blob. Its digest no longer matches.'
-      : 'Loom rejects hardlinks. Making one path writable would make the store writable too: all three names refer to one file.'
-      : copy ? 'Without cloning, Loom verifies a separate copy for each checkout. Each starts with its own blocks.'
-      : edited ? 'The filesystem split off the edited blocks for fix-codegen. The store and main still share the original bytes.'
-      : 'Three distinct files share one set of blocks. Edit the header to see what copy-on-write does.';
+    return linked ? edited ? 'The write reached all three names. The build in main sees 999, and the store blob no longer matches its digest.'
+      : 'Loom rejects hardlinks. All three names refer to inode #4091. Making the header writable would make the store writable too.'
+      : copy ? 'Without cloning, Loom verifies a separate copy for each checkout. The three files occupy 192 KiB even before the first edit.'
+      : edited ? 'The filesystem gave fix-codegen block 16 in place of block 6. The other 15 blocks are still shared. Total: 68 KiB.'
+      : 'Three inodes point to the same 16 blocks. The files occupy 64 KiB in all. Edit the header to split off one block.';
   }
 
   function upgrade(scene: HTMLElement, mode: string) {
-    const slider = scene.querySelector<HTMLInputElement>('input')!;
+    const slider = scene.querySelector<HTMLInputElement>('[data-position]')!;
     const offset = slider.valueAsNumber;
     scene.querySelector('output')!.textContent = `${offset} MiB`;
+    slider.style.setProperty('--progress', `${(offset - 1) / 45 * 100}%`);
     slider.setAttribute('aria-valuetext', `${offset} MiB`);
     const fast = mode === 'fast';
+    const streams = scene.querySelector<HTMLElement>('.loom-streams')!;
+    streams.style.setProperty('--offset', `${offset / 48 * 100}%`);
+    streams.querySelector('.loom-insertion')!.classList.toggle('at-end', offset > 36);
+    // Keep the original cuts fixed while the insertion moves. Each integer MiB
+    // falls halfway through a .3 MiB chunk. The affected span is .3 + .7 + .3 MiB.
+    const chunks = Array.from({length: 96}, (_, i) => fast ? (i % 2 ? 0.7 : 0.3) : 0.5);
+    if (fast) {
+      chunks[0] -= 0.15;
+      chunks[95] += 0.15;
+    }
+    const start = 2 * offset;
     const added = (fast ? 1.3 : 48 - offset) + 2 / 1024;
-    const percent = Math.round(100 * (1 - added / (48 + 2 / 1024)));
-    // Illustrative 96-chunk map. Five short chunks around the insertion span 1.3 MiB.
-    const start = fast ? Math.round(offset / 46.7 * 91) : offset * 2;
-    const end = fast ? start + 5 : 96;
-    scene.querySelectorAll('.loom-chunks').forEach((bar, version) => {
-      bar.replaceChildren(...Array.from({length: !fast && version ? 97 : 96}, (_, i) => {
-        const block = document.createElement('i');
-        const affected = i >= start && (i < end || !fast);
-        if (version && affected) block.className = 'inserted';
-        return block;
+    const reused = 48 + 2 / 1024 - added;
+    streams.querySelectorAll('.loom-stream').forEach((bar, version) => {
+      const widths = [...chunks];
+      if (version && fast) widths.splice(start, 3, 0.45, 0.51, 0.34 + 2 / 1024);
+      if (version && !fast) widths.push(2 / 1024);
+      bar.replaceChildren(...widths.map((width, i) => {
+        const chunk = document.createElement('i');
+        chunk.style.flexGrow = String(width);
+        if (version && i >= start && (!fast || i < start + 3)) chunk.className = 'changed';
+        return chunk;
       }));
     });
-    scene.querySelector('[data-port="map1"] small')!.textContent = `${added.toFixed(1)} MiB new · ${percent}% reused`;
-    return fast ? 'In this example, FastCDC finds the same boundaries again after five new chunks (orange). The other 91 chunks match.'
-      : 'At fixed 512 KiB intervals, every cut after the insertion lands 2 KiB earlier in the original data. Only the prefix still matches.';
+    scene.querySelector('[data-reuse]')!.textContent = `${reused.toFixed(1)} MiB reused (${Math.round(reused / (48 + 2 / 1024) * 100)}%)`;
+    scene.querySelector('[data-added]')!.textContent = `${added.toFixed(1)} MiB new`;
+    return fast ? 'FastCDC cuts by content. In this example the boundaries line up again after three new chunks. The other 93 match the old file.'
+      : 'Every 512 KiB cut after the insertion lands 2 KiB earlier in the original data. Only the chunks before the insertion match.';
   }
 
   function cleanup(scene: HTMLElement) {
-    const reached = new Set<string>();
+    const reached = new Set([...scene.querySelectorAll<HTMLInputElement>('input:checked')].map(input => input.value));
     let total = 0;
-    // DOM order is topological: roots, trees, then disjoint chunk sets.
-    for (const node of scene.querySelectorAll<HTMLElement>('[data-port]')) {
-      const active = node.querySelector('input')?.checked ?? reached.has(node.dataset.port!);
-      node.dataset.active = String(active);
-      if (active) node.dataset.to?.split(' ').forEach(id => reached.add(id));
-      if (node.dataset.size) {
-        const size = Number(node.dataset.size);
-        if (!active) total += size;
-        node.querySelector('small')!.textContent = `${size.toFixed(1)} MiB · ${active ? 'kept' : 'eligible'}`;
-      }
+    for (const tree of scene.querySelectorAll<HTMLElement>('[data-tree]')) {
+      tree.dataset.active = String(reached.has(tree.dataset.tree!));
     }
-    return `${total.toFixed(1)} MiB eligible for cleanup. ${reached.has('shared') ? 'Either version keeps the shared header and unchanged Clang chunks.' : 'Neither version needs the shared chunks anymore.'}`;
+    for (const bucket of scene.querySelectorAll<HTMLElement>('[data-owners]')) {
+      const active = bucket.dataset.owners!.split(' ').some(id => reached.has(id));
+      bucket.dataset.active = String(active);
+      if (!active) total += Number(bucket.dataset.size);
+      bucket.querySelector('[data-status]')!.textContent = active ? 'kept' : 'eligible';
+    }
+    return `${total.toFixed(1)} MiB eligible for cleanup. ${reached.has('old') || reached.has('new') ? 'Either version keeps the shared header and unchanged Clang chunks.' : 'Neither version needs the shared chunks anymore.'}`;
   }
 
   for (const story of document.querySelectorAll<HTMLElement>('.loom-story')) {
@@ -251,19 +207,55 @@ const buckets = [
     const steps = [...story.querySelectorAll<HTMLButtonElement>('[data-step]')];
     const prev = story.querySelector<HTMLButtonElement>('[data-prev]')!;
     const next = story.querySelector<HTMLButtonElement>('[data-next]')!;
-    const overlay = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    overlay.setAttribute('aria-hidden', 'true');
+    const routes = story.querySelector<SVGGElement>('.loom-routes g')!;
     let step = 0;
-    const redraw = () => connect(overlay.parentElement!, overlay);
-    const observer = new ResizeObserver(redraw);
+    let frame = 0;
+    function draw() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const scene = scenes[step];
+        const origin = story.getBoundingClientRect();
+        const lines: SVGPathElement[] = [];
+        for (const source of scene.querySelectorAll<HTMLElement>('[data-to]:not([hidden])')) {
+          const a = source.getBoundingClientRect();
+          const targets = source.dataset.to!.split(' ');
+          targets.forEach((id, i) => {
+            const target = scene.querySelector<HTMLElement>(`[data-port="${id}"]`)!;
+            const b = target.getBoundingClientRect();
+            // Narrow layouts stack some columns instead of connecting them.
+            const downward = id === 'lock' && b.top > a.bottom;
+            if (!downward && b.left - a.right < 20) return;
+            const x = a.right - origin.left + 6;
+            const end = b.left - origin.left - 6;
+            const mid = (x + end) / 2;
+            const y = a.top + a.height / 2 - origin.top;
+            const to = b.top + b.height / 2 - origin.top;
+            const fromY = Math.abs(y - to) < 1 ? y : y + (i - (targets.length - 1) / 2) * 24;
+            const toY = to + Math.sign(y - to) * (Math.abs(y - to) < 1 ? 0 : 10);
+            const path = routes.children[lines.length] as SVGPathElement | undefined
+              ?? document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            const segment = Math.abs(fromY - toY) < 1 ? `H${end}` : `C${mid} ${fromY} ${mid} ${toY} ${end} ${toY}`;
+            path.setAttribute('d', downward
+              ? `M${a.left - origin.left + 16} ${a.bottom - origin.top + 6}V${b.top - origin.top - 6}`
+              : `M${x} ${fromY}${segment}`);
+            path.classList.toggle('inactive', source.dataset.active === 'false' || source.matches(':has(input:not(:checked))'));
+            lines.push(path);
+          });
+        }
+        if (routes.children.length !== lines.length) routes.replaceChildren(...lines);
+      });
+    }
+    new ResizeObserver(draw).observe(story);
+    document.fonts.ready.then(draw);
     function update() {
+      draw();
       const scene = scenes[step];
       const mode = scene.querySelector<HTMLElement>('[aria-pressed="true"]')?.dataset.mode;
       if (step) scene.querySelector('.loom-result')!.textContent = step === 1 ? checkout(scene, mode!)
         : step === 2 ? upgrade(scene, mode!) : cleanup(scene);
-      redraw();
     }
     function show(index: number) {
+      routes.replaceChildren();
       step = index;
       steps.forEach((button, i) => {
         if (i === step) button.setAttribute('aria-current', 'step');
@@ -273,11 +265,6 @@ const buckets = [
       prev.disabled = step === 0;
       next.disabled = step === steps.length - 1;
       next.textContent = next.disabled ? 'Next →' : `Next: ${steps[step + 1].textContent!.slice(3)} →`;
-      const grid = scenes[step].querySelector<HTMLElement>('.loom-grid')!;
-      grid.append(overlay);
-      observer.disconnect();
-      observer.observe(grid);
-      grid.querySelectorAll('[data-port]').forEach(node => observer.observe(node));
       update();
     }
     steps.forEach((button, i) => button.addEventListener('click', () => show(i)));
@@ -289,6 +276,5 @@ const buckets = [
     }));
     story.addEventListener('input', update);
     show(0);
-    document.fonts.ready.then(redraw);
   }
 </script>
