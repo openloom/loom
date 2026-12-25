@@ -21,14 +21,7 @@ const buckets = [
     {steps.map((name, i) => <button type="button" data-step={i} aria-current={i === 0 ? 'step' : undefined}><span>0{i + 1}</span> {name}</button>)}
   </div>
 
-  <svg class="loom-routes" aria-hidden="true">
-    <defs>
-      <marker id="loom-tip" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto">
-        <path d="M0 .25 6 3 0 5.75Z" fill="currentColor" />
-      </marker>
-    </defs>
-    <g fill="none" stroke="currentColor" stroke-width="1.25" marker-end="url(#loom-tip)"></g>
-  </svg>
+  <svg class="loom-routes" aria-hidden="true" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></svg>
 
   <div data-scene>
     <p class="loom-prompt"><code>loom.toml</code> names the archive. <code>loom lock</code> records the digest of the directory inside.</p>
@@ -37,8 +30,8 @@ const buckets = [
       <div class="loom-recipe" data-to="lock"><code class="loom-ref">loom.toml</code><small>llvm-19.1.tar.zst</small></div>
       <div class="loom-lock" data-port="lock" data-to="tree"><code class="loom-ref">loom.lock</code><small>blake3:a9f1…</small></div>
       <span class="loom-boundary">Identity boundary</span>
-      <table data-port="tree" aria-label="Directory entries in name order">
-        <thead><tr><th colspan="3">Tree <code>a9f1…</code></th></tr></thead>
+      <table aria-label="Directory entries in name order">
+        <thead><tr data-port="tree"><th colspan="3">Tree <code>a9f1…</code></th></tr></thead>
         <tbody>
           <tr data-to="map"><td>Tree</td><th scope="row"><code>bin/</code></th><td><code>7c12…</code></td></tr>
           <tr><td>Link</td><th scope="row"><code>cc</code></th><td><code>→ bin/clang</code></td></tr>
@@ -62,7 +55,7 @@ const buckets = [
       <label><input type="checkbox" data-edit /> Edit <code>fix-codegen/</code></label>
     </div>
     <div class="loom-files">
-      <h3>Paths</h3><h3>Inodes</h3><h3>Physical blocks · 4 KiB each</h3>
+      <h3>Paths · limits.h</h3><h3>Inodes</h3><h3>Physical blocks · 4 KiB each</h3>
       {paths.map((name, i) => <div class="loom-file">
         <div data-to={`inode${i}`}><code class="loom-ref">{name}</code><small><code>#define MAX <b></b></code></small></div>
         <div data-port={`inode${i}`} data-to={`disk${i}`}><code data-inode></code><small data-permission></small></div>
@@ -127,6 +120,13 @@ const buckets = [
 </figure>
 
 <script>
+  function path(d: string, tone: string) {
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    line.setAttribute('d', d);
+    line.setAttribute('stroke', `var(--${tone})`);
+    return line;
+  }
+
   function checkout(scene: HTMLElement, mode: string) {
     const edited = scene.querySelector<HTMLInputElement>('[data-edit]')!.checked;
     const linked = mode === 'hardlink';
@@ -136,7 +136,7 @@ const buckets = [
       row.querySelectorAll<HTMLElement>('[data-port]').forEach(port => port.hidden = linked && i !== 1);
       const changed = edited && (linked || i === 2);
       const start = copy ? 16 * i : 0;
-      row.classList.toggle('changed', changed);
+      row.classList.toggle('changed', changed && mode === 'cow');
       row.classList.toggle('corrupt', linked && edited);
       row.querySelector('b')!.textContent = changed ? '999' : '320';
       row.querySelector('[data-inode]')!.textContent = `#${linked ? 4091 : 4091 + i}`;
@@ -207,42 +207,47 @@ const buckets = [
     const steps = [...story.querySelectorAll<HTMLButtonElement>('[data-step]')];
     const prev = story.querySelector<HTMLButtonElement>('[data-prev]')!;
     const next = story.querySelector<HTMLButtonElement>('[data-next]')!;
-    const routes = story.querySelector<SVGGElement>('.loom-routes g')!;
+    const routes = story.querySelector<SVGSVGElement>('.loom-routes')!;
     let step = 0;
     let frame = 0;
     function draw() {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         const scene = scenes[step];
-        const origin = story.getBoundingClientRect();
+        const origin = routes.getBoundingClientRect();
         const lines: SVGPathElement[] = [];
+        const tips = new Map<string, SVGPathElement>();
         for (const source of scene.querySelectorAll<HTMLElement>('[data-to]:not([hidden])')) {
           const a = source.getBoundingClientRect();
-          const targets = source.dataset.to!.split(' ');
-          targets.forEach((id, i) => {
+          for (const id of source.dataset.to!.split(' ')) {
             const target = scene.querySelector<HTMLElement>(`[data-port="${id}"]`)!;
             const b = target.getBoundingClientRect();
             // Narrow layouts stack some columns instead of connecting them.
             const downward = id === 'lock' && b.top > a.bottom;
-            if (!downward && b.left - a.right < 20) return;
-            const x = a.right - origin.left + 6;
-            const end = b.left - origin.left - 6;
-            const mid = (x + end) / 2;
-            const y = a.top + a.height / 2 - origin.top;
-            const to = b.top + b.height / 2 - origin.top;
-            const fromY = Math.abs(y - to) < 1 ? y : y + (i - (targets.length - 1) / 2) * 24;
-            const toY = to + Math.sign(y - to) * (Math.abs(y - to) < 1 ? 0 : 10);
-            const path = routes.children[lines.length] as SVGPathElement | undefined
-              ?? document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            const segment = Math.abs(fromY - toY) < 1 ? `H${end}` : `C${mid} ${fromY} ${mid} ${toY} ${end} ${toY}`;
-            path.setAttribute('d', downward
-              ? `M${a.left - origin.left + 16} ${a.bottom - origin.top + 6}V${b.top - origin.top - 6}`
-              : `M${x} ${fromY}${segment}`);
-            path.classList.toggle('inactive', source.dataset.active === 'false' || source.matches(':has(input:not(:checked))'));
-            lines.push(path);
-          });
+            if (!downward && b.left - a.right < 20) continue;
+            const tone = target.matches('[data-owners][data-active="false"]') ? 'loom-seg-eligible'
+              : source.matches('[data-active="false"], label:has(input:not(:checked))') ? 'muted-wire'
+              : source.closest('.corrupt') ? 'corrupt' : source.closest('.changed') ? 'edit' : 'wire';
+            let x = a.right - origin.left + 9, end = b.left - origin.left - 9;
+            let y = a.top + a.height / 2 - origin.top, to = b.top + b.height / 2 - origin.top;
+            if (downward) {
+              const code = target.querySelector('code')!.getBoundingClientRect();
+              x = end = code.left + code.width / 2 - origin.left;
+              y = a.bottom - origin.top + 7;
+              to = b.top - origin.top - 7;
+            } else if (Math.abs(y - to) < 1) y = to;
+            const dx = (end - x) * 0.52;
+            const line = path(`M${x} ${y}` + (downward ? `V${to}` : `C${x+dx} ${y} ${end-dx} ${to} ${end} ${to}`), tone);
+            // A shared target gets one chevron, with live branches above muted ones.
+            if (tone === 'muted-wire') {
+              line.setAttribute('stroke-dasharray', '3 4');
+              lines.unshift(line);
+              if (tips.has(id)) continue;
+            } else lines.push(line);
+            tips.set(id, path(`M${end} ${to}` + (downward ? 'm-3 -4 3 4 3 -4' : 'm-4 -3 4 3 -4 3'), tone));
+          }
         }
-        if (routes.children.length !== lines.length) routes.replaceChildren(...lines);
+        routes.replaceChildren(...lines, ...tips.values());
       });
     }
     new ResizeObserver(draw).observe(story);

@@ -393,7 +393,11 @@
   --changed: light-dark(#965300, #ffc069);
   --new: light-dark(#cd8627, #edb263);
   --error: light-dark(#ac253f, #ff97a6);
-  --gutter: clamp(2.25rem, 7cqi, 4rem);
+  --wire: light-dark(#9ba7b5, #657381);
+  --muted-wire: color-mix(in srgb, var(--wire) 45%, var(--sl-color-bg));
+  --edit: light-dark(#1862b7, #86caff);
+  --corrupt: light-dark(#ba5043, #ed907e);
+  --gutter: clamp(2rem, 50cqi - 16rem, 5.25rem);
   container-type: inline-size;
   position: relative;
   margin: 1.5rem 0;
@@ -489,7 +493,6 @@
   .loom-story input[type] { appearance: auto; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .loom-routes g path { transition: opacity 160ms ease; }
   .loom-volume i, .loom-story input[type='checkbox'] { transition: background-color 160ms ease; }
 }
 .loom-story output { width: 3.3rem; color: var(--active); font-weight: 650; text-align: right; }
@@ -499,16 +502,21 @@
   width: 100%;
   height: 100%;
   pointer-events: none;
-  color: var(--active);
 }
-.loom-routes .inactive { stroke-dasharray: 3 3; opacity: 0.25; }
 
 .loom-directory, .loom-files, .loom-versions, .loom-retention {
   display: grid;
   align-items: center;
+  justify-content: center;
   column-gap: var(--gutter);
   font-size: clamp(0.85rem, 2.1cqi, 0.94rem);
 }
+.loom-story [data-to]:not(tr), .loom-object, .loom-versions [data-port='shared'] { width: fit-content; }
+.loom-directory :is(.loom-recipe, .loom-lock, h3:first-child), .loom-files h3:first-child, .loom-file > :first-child {
+  justify-self: end;
+  text-align: right;
+}
+.loom-files, .loom-retention { --block: light-dark(#8394a9, #778ba4); }
 .loom-story h3 {
   margin: 0;
   font-size: 0.71rem;
@@ -520,14 +528,14 @@
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
-.loom-ref { color: var(--active); }
+.loom-ref { color: var(--ink); }
 .loom-story .loom-ref { font-weight: 600; }
 .loom-directory {
-  grid-template-columns: 1fr 1.64fr 1.26fr;
-  grid-template-rows: auto 1rem repeat(4, 2.9rem) 1.6rem;
+  grid-template-columns: repeat(3, max-content);
+  grid-template-rows: auto 5.625rem repeat(4, 3rem) 1.5rem;
 }
-.loom-recipe { grid-area: 3 / 1 / 4; }
-.loom-lock { grid-area: 4 / 1 / 6; }
+.loom-recipe { grid-area: 2 / 1; align-self: start; margin-top: 1rem; }
+.loom-lock { grid-area: 3 / 1; }
 .loom-boundary {
   grid-area: 1 / 3 / -1;
   align-self: stretch;
@@ -543,8 +551,8 @@
 .loom-directory h3:nth-child(3) { grid-area: 1 / 3; }
 .loom-directory table { grid-area: 3 / 2 / 7; border-collapse: collapse; width: 100%; }
 .loom-directory :is(th, td) {
-  height: 2.9rem;
-  padding: 0 0.52rem;
+  height: 3rem;
+  padding: 0 0.45rem;
   text-align: left;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
@@ -558,7 +566,7 @@
 .loom-object[data-port='map'] { grid-row: 4; }
 .loom-object[data-port='blob'] { grid-row: 6; }
 
-.loom-files { grid-template-columns: 1.12fr 0.84fr 2fr; }
+.loom-files { grid-template-columns: max-content max-content minmax(min-content, 16rem); }
 .loom-file {
   display: grid;
   grid-column: 1 / -1;
@@ -572,11 +580,10 @@
 .loom-blocks, .loom-stream { display: flex; height: 1.35rem; color: var(--block); }
 .loom-blocks { gap: 2px; }
 .loom-blocks i, .loom-stream i { flex: 1 0 0; background: currentColor; }
-.loom-files:has(.changed) .loom-blocks i:nth-child(7) { outline: 1px solid currentColor; outline-offset: 1px; }
-.loom-file.corrupt { --changed: var(--error); }
-.loom-file.changed :is(b, [data-address]), .loom-file.changed i:nth-child(7) { color: var(--changed); }
+.loom-file.corrupt { --edit: var(--corrupt); }
+.loom-file:is(.changed, .corrupt) :is(b, i:nth-child(7)) { color: var(--edit); }
 
-.loom-versions { grid-template-columns: 1.6fr 1fr 1fr; row-gap: 0.45rem; }
+.loom-versions { grid-template-columns: repeat(3, max-content); row-gap: 0.45rem; }
 .loom-digest { padding: 0.3rem 0.65rem; white-space: nowrap; }
 .loom-versions [data-port='shared'] { grid-area: 2 / 3 / 4; }
 .loom-streams { --label: 6.4rem; font-size: 0.85rem; }
@@ -611,7 +618,7 @@
 .loom-key span::before { content: ''; display: inline-block; width: 0.64rem; height: 0.64rem; margin-right: 0.4rem; background: var(--block); }
 .loom-key [data-added]::before { background: var(--new); }
 
-.loom-retention { grid-auto-flow: dense; grid-template-columns: 1.16fr 0.56fr 1.28fr; grid-template-rows: auto repeat(4, 4rem); }
+.loom-retention { grid-auto-flow: dense; grid-template-columns: max-content max-content minmax(min-content, 15rem); grid-template-rows: auto repeat(4, 4.25rem); }
 .loom-retention label { grid-column: 1; }
 .loom-retention [data-tree] { grid-column: 2; }
 .loom-retention [data-tree='old'] { grid-row: 2 / 4; }
@@ -623,10 +630,9 @@
 .loom-retention [data-owners] small:first-of-type { text-align: right; }
 .loom-volume { height: 0.55rem; background: var(--band); margin-top: 0.32rem; }
 .loom-volume i { display: block; height: 100%; background: var(--block); }
-.loom-retention [data-active='false'] .loom-volume i { background: var(--new); }
+.loom-retention [data-active='false'] .loom-volume i { background: var(--loom-seg-eligible); }
 .loom-retention [data-active='false'] [data-status] { color: var(--changed); font-weight: 600; }
 .loom-retention :is(label:has(input:not(:checked)), [data-tree][data-active='false']) code { color: var(--note); }
-.loom-retention label:has(:checked) code { color: var(--active); }
 .loom-story .loom-result { margin: 1.2rem 0 0; border-top: 1px solid var(--line); padding-top: 0.9rem; text-wrap: pretty; }
 .loom-nav { margin-top: 0.85rem; }
 .loom-nav button { color: var(--active); border-radius: 0.42rem; padding: 0.45rem 0.75rem; background: var(--band); }
@@ -637,12 +643,16 @@
   .loom-steps { grid-template-columns: repeat(2, 1fr); gap: 0.15rem 1rem; }
   .loom-directory, .loom-retention { grid-template-columns: 1fr 1fr; grid-template-rows: none; row-gap: 0.65rem; }
   .loom-directory > *, .loom-directory table, .loom-retention > * { grid-area: auto; }
+  .loom-directory .loom-recipe { margin-top: 0; align-self: center; }
+  .loom-directory .loom-lock { justify-self: start; text-align: left; }
   .loom-directory h3, .loom-directory table { grid-column: 1 / -1; }
   .loom-directory h3:nth-child(2) { grid-row: 3; }
   .loom-directory h3:nth-child(3) { grid-area: 5 / 1 / 6 / -1; border-top: 1px dashed var(--line); padding-top: 0.55rem; }
   .loom-directory .loom-boundary { display: none; }
   .loom-directory .loom-object[data-port] { grid-area: 6 / auto; }
-  .loom-retention { grid-template-columns: 1.8fr 1fr; }
+  .loom-retention { grid-template-columns: minmax(0, 12.5rem) 4.25rem; }
+  .loom-retention label span { min-width: 0; }
+  .loom-retention label code { white-space: normal; overflow-wrap: anywhere; }
   .loom-retention h3:nth-child(3) { grid-area: 6 / 1 / 7 / -1; }
   .loom-retention [data-owners] { grid-column: 1 / -1; }
   .loom-options [role='group'] { font-size: 0.78rem; }
