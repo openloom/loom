@@ -593,6 +593,7 @@ fn e5_synthetic_scale_500_snapshots_200k_chunks_tier_a_latency() {
             manifest_path: None,
             start_dir: Some(ws.clone()),
             reconcile_disk: false,
+            ..Default::default()
         },
         &warnings,
     )
@@ -617,6 +618,7 @@ fn e5_synthetic_scale_500_snapshots_200k_chunks_tier_a_latency() {
             manifest_path: None,
             start_dir: Some(ws),
             reconcile_disk: false,
+            ..Default::default()
         },
         &warnings_b,
     )

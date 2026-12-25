@@ -50,6 +50,7 @@ pub type RescanHook = Box<dyn FnOnce(&Path) + Send>;
 #[derive(Default)]
 pub struct SyncOptions {
     pub name: Option<String>,
+    pub reason: Option<String>,
     pub allow_lossy_metadata: bool,
     /// Test-only: force Path B (`two_rename_posix`) even on APFS/Linux with atomic swap.
     pub force_two_rename: bool,
@@ -106,6 +107,18 @@ pub fn sync_directory(
     if let Some(ref tag) = opts.name {
         validate_identifier(tag)?;
     }
+    let normalized_reason = match opts.reason.as_deref() {
+        Some(r) => {
+            if opts.name.is_none() {
+                return Err(LoomError::InvalidIdentifier {
+                    value: "--reason".to_owned(),
+                    reason: "`--reason` requires `--name` on `loom sync` (unnamed sync snapshots are Tier 3 cache, not pins)".to_owned(),
+                });
+            }
+            Some(crate::meta::validate_pin_reason(r)?)
+        }
+        None => None,
+    };
 
     let lock = paths.acquire_exclusive()?;
     run_startup_recovery_if_needed(paths, &lock)?;
@@ -158,6 +171,7 @@ pub fn sync_directory(
         state: PinState::Reserved,
         op_uuid: Some(op_uuid.clone()),
         pinned_at: now,
+        reason: normalized_reason.clone(),
     });
     let initial_meta_pins: Vec<MetaPin> = reserved_pin.iter().cloned().collect();
     let export = build_meta_from_built(&snap, &built, initial_meta_pins, 1);
@@ -324,6 +338,7 @@ pub fn sync_directory(
             state: PinState::Active,
             op_uuid: None,
             pinned_at: now,
+            reason: normalized_reason.clone(),
         };
         let next_gen = current_meta_generation(&paths.snapshots_dir, &snapshot_id) + 1;
         let final_export = cat.build_meta_export(&snapshot_id, next_gen, Some(vec![active_pin]))?;
@@ -918,8 +933,12 @@ fn finalize_catalog_idempotent(
 ) -> Result<()> {
     if let Some(ref tag) = journal.reserved_tag {
         // Rewrite `.meta` with active pin first, then idempotently promote/insert in SQLite.
-        let mut pins: Vec<MetaPin> = cat
-            .list_pins_for_snapshot(sid)?
+        let existing_pins = cat.list_pins_for_snapshot(sid)?;
+        let reserved_reason = existing_pins
+            .iter()
+            .find(|p| p.op_uuid.as_deref() == Some(&journal.op_uuid) || p.name.as_deref() == Some(tag))
+            .and_then(|p| p.reason.clone());
+        let mut pins: Vec<MetaPin> = existing_pins
             .into_iter()
             .filter(|p| p.op_uuid.as_deref() != Some(&journal.op_uuid) && p.name.as_deref() != Some(tag))
             .map(|p| MetaPin {
@@ -927,6 +946,7 @@ fn finalize_catalog_idempotent(
                 state: p.state,
                 op_uuid: p.op_uuid,
                 pinned_at: p.pinned_at,
+                reason: p.reason,
             })
             .collect();
         pins.push(MetaPin {
@@ -934,11 +954,12 @@ fn finalize_catalog_idempotent(
             state: PinState::Active,
             op_uuid: None,
             pinned_at: journal.created_at_unix,
+            reason: reserved_reason.clone(),
         });
         let next_gen = current_meta_generation(&paths.snapshots_dir, sid) + 1;
         let export = cat.build_meta_export(sid, next_gen, Some(pins))?;
         write_meta_atomic(&paths.tmp_dir, &paths.snapshots_dir, &export)?;
-        cat.ensure_active_pin_for_sync(sid, tag, &journal.op_uuid)?;
+        cat.ensure_active_pin_for_sync(sid, tag, &journal.op_uuid, reserved_reason.as_deref())?;
     }
     Ok(())
 }

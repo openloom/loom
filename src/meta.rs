@@ -10,6 +10,37 @@ use crate::wire::{FileDigest, MapDigest, SnapshotId, TreeDigest};
 
 pub const META_MAGIC: [u8; 4] = *b"LMTA";
 pub const META_VERSION_V1: u8 = 1;
+pub const META_VERSION_V2: u8 = 2;
+pub const MAX_PIN_REASON_BYTES: usize = 512;
+
+/// Validate and normalize an optional human pin reason (RFC 0006 §5):
+/// trims whitespace, rejects empty strings, rejects > 512 UTF-8 bytes, and rejects control chars.
+pub fn validate_pin_reason(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LoomError::InvalidIdentifier {
+            value: raw.to_owned(),
+            reason: "pin reason must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_PIN_REASON_BYTES {
+        let preview: String = trimmed.chars().take(32).collect();
+        return Err(LoomError::InvalidIdentifier {
+            value: format!("{preview}..."),
+            reason: format!(
+                "pin reason exceeds maximum length of {MAX_PIN_REASON_BYTES} bytes (got {})",
+                trimmed.len()
+            ),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(LoomError::InvalidIdentifier {
+            value: trimmed.to_owned(),
+            reason: "pin reason must not contain control characters or newlines".to_owned(),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinState {
@@ -55,6 +86,7 @@ pub struct MetaPin {
     pub state: PinState,
     pub op_uuid: Option<String>,
     pub pinned_at: i64,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,9 +114,18 @@ pub struct SnapshotMetaExport {
 
 impl SnapshotMetaExport {
     pub fn encode(&self) -> Result<Vec<u8>> {
+        // Selective v1/v2 encoding (RFC 0006 §5): write v1 whenever no pin carries a reason
+        // so untouched snapshots remain readable by v1 decoders, and v2 when any reason is present.
+        let use_v2 = self.pins.iter().any(|p| p.reason.is_some());
+        let version = if use_v2 {
+            META_VERSION_V2
+        } else {
+            META_VERSION_V1
+        };
+
         let mut buf = Vec::with_capacity(256 + self.objects.len() * 128);
         buf.extend_from_slice(&META_MAGIC);
-        buf.push(META_VERSION_V1);
+        buf.push(version);
         buf.extend_from_slice(&self.generation.to_le_bytes());
         write_str(&mut buf, self.snapshot_id.as_str())?;
         buf.extend_from_slice(self.root_tree_digest.as_bytes());
@@ -109,6 +150,9 @@ impl SnapshotMetaExport {
             buf.push(p.state.to_u8());
             write_opt_str(&mut buf, p.op_uuid.as_deref())?;
             buf.extend_from_slice(&p.pinned_at.to_le_bytes());
+            if use_v2 {
+                write_opt_str(&mut buf, p.reason.as_deref())?;
+            }
         }
 
         let map_count = u32::try_from(self.snapshot_maps.len())
@@ -156,7 +200,7 @@ impl SnapshotMetaExport {
             return Err(LoomError::Wire("invalid .meta magic".to_owned()));
         }
         let ver = cur.read_u8()?;
-        if ver != META_VERSION_V1 {
+        if ver != META_VERSION_V1 && ver != META_VERSION_V2 {
             return Err(LoomError::Wire(format!("unsupported .meta version {ver}")));
         }
         let generation = cur.read_u64()?;
@@ -183,11 +227,17 @@ impl SnapshotMetaExport {
             let state = PinState::from_u8(cur.read_u8()?)?;
             let op_uuid = cur.read_opt_str()?;
             let pinned_at = cur.read_i64()?;
+            let reason = if ver >= META_VERSION_V2 {
+                cur.read_opt_str()?
+            } else {
+                None
+            };
             pins.push(MetaPin {
                 name,
                 state,
                 op_uuid,
                 pinned_at,
+                reason,
             });
         }
 

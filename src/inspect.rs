@@ -1,10 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
+use crate::accounting::{
+    AnalysisOptions, CacheBand, ChunkPartition, CleanupPreview, DEFAULT_MAX_INCIDENCE_COLUMNS,
+    IncidenceMatrix, RetentionAnalysis, RootId, UnreadableJournalSummary, UsageFreshness,
+    WorkspaceStorageAccounting, compute_workspace_storage_accounting, summarize_unreadable_journal,
+};
 use crate::blob::{BlobStore, LooseBlobStore};
 use crate::catalog::{Catalog, CatalogReadMode, StoreOpenState, StorePaths, open_store_readonly};
 use crate::diag::{InspectionOutcome, LoomWarning, WarningCollector};
@@ -15,7 +20,7 @@ use crate::recipe::{
     LoomConfig, LoomLock, LoomManifest, RECIPE_SCHEMA_V1, WorkspaceLocation, discover_workspace,
 };
 use crate::retention::{
-    ExtendedGcReport, GcOptions, WorkspaceLockState, gc_three_tier, verify_lockfile_roots_with_collector,
+    ExtendedGcReport, GcOptions, WorkspaceLockState, gc_three_tier, run_three_tier_gc_locked,
 };
 use crate::sync::{RecoveryAction, ack_manual_recovery, recover_command};
 use crate::wire::{ChunkDigest, SnapshotId, TreeDigest};
@@ -208,12 +213,52 @@ pub enum StatusScope {
     Global,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StatusOptions {
     pub all: bool,
     pub manifest_path: Option<PathBuf>,
     pub start_dir: Option<PathBuf>,
     pub reconcile_disk: bool,
+    pub max_columns: usize,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            all: false,
+            manifest_path: None,
+            start_dir: None,
+            reconcile_disk: false,
+            max_columns: DEFAULT_MAX_INCIDENCE_COLUMNS,
+        }
+    }
+}
+
+/// Seven-state manifest-vs-lockfile-vs-store drift classification (RFC 0006 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactDriftState {
+    Synced,
+    Unregistered,
+    NotCached,
+    LockfileDrifted,
+    Unlocked,
+    StaleInLockfile,
+    LockfileOnly,
+}
+
+impl ArtifactDriftState {
+    pub fn human_label(self) -> &'static str {
+        match self {
+            ArtifactDriftState::Synced => "synced",
+            ArtifactDriftState::Unregistered => "unregistered",
+            ArtifactDriftState::NotCached => "not cached",
+            ArtifactDriftState::LockfileDrifted => "lockfile drifted",
+            ArtifactDriftState::Unlocked => "unlocked",
+            ArtifactDriftState::StaleInLockfile => "stale in lockfile",
+            ArtifactDriftState::LockfileOnly => "lockfile only",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,11 +297,13 @@ pub struct WorkspaceStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lockfile_error: Option<String>,
     pub artifacts: Vec<WorkspaceArtifactStatus>,
+    pub storage: WorkspaceStorageAccounting,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceArtifactStatus {
     pub name: String,
+    pub drift_state: ArtifactDriftState,
     pub declared_in_manifest: bool,
     pub locked_tree_digest: Option<String>,
     pub recipe_drifted: Option<bool>,
@@ -264,6 +311,7 @@ pub struct WorkspaceArtifactStatus {
     pub cached: Observation<bool>,
     pub logical_bytes: Option<u64>,
     pub distinct_chunk_bytes: Option<u64>,
+    pub usage: UsageFreshness,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -272,6 +320,10 @@ pub struct GlobalStorageStatus {
     pub catalog_chunk_bytes: Observation<u64>,
     pub disk_chunk_count: Observation<usize>,
     pub disk_chunk_bytes: Observation<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreferenced_blob_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreferenced_blob_bytes: Option<u64>,
     pub tier1_protected_bytes: u64,
     pub tier2_protected_bytes: u64,
     pub tier3_evictable_bytes: u64,
@@ -282,8 +334,13 @@ pub struct GlobalPinEntry {
     pub name: Option<String>,
     pub snapshot_id: String,
     pub state: String,
+    pub pinned_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub usage: UsageFreshness,
     pub logical_bytes: u64,
     pub unique_reclaimable_bytes: u64,
+    pub partition: ChunkPartition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -292,8 +349,11 @@ pub struct GlobalWorkspaceEntry {
     pub observation: StatusObservation,
     pub retention: &'static str,
     pub artifact_count: usize,
+    pub stale_artifact_count: usize,
+    pub usage: UsageFreshness,
     pub logical_bytes: u64,
     pub unique_reclaimable_bytes: u64,
+    pub partition: ChunkPartition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,8 +361,10 @@ pub struct GlobalCacheEntry {
     pub snapshot_id: String,
     pub origin: String,
     pub band: &'static str,
+    pub usage: UsageFreshness,
     pub logical_bytes: u64,
     pub unique_reclaimable_bytes: u64,
+    pub partition: ChunkPartition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,6 +381,7 @@ pub struct GlobalStoreStatus {
     pub workspaces: Vec<GlobalWorkspaceEntry>,
     pub cache: Vec<GlobalCacheEntry>,
     pub journals: Vec<GlobalJournalEntry>,
+    pub incidence_matrix: IncidenceMatrix,
 }
 
 /// Strictly non-creating, scope-bounded `loom status` inspection (RFC 0005 §3, §4, §7).
@@ -336,7 +399,9 @@ pub fn inspect_status(
     // Determine scope before touching global lockfiles so workspace scope never
     // reads unrelated `loom.lock` files on disk (RFC 0005 §4).
     let (scope, workspace_loc) = if opts.all {
-        (StatusScope::Global, None)
+        // Still discover enclosing workspace (if any) so the incidence matrix puts it in column 1!
+        let focus_ws = discover_workspace(opts.manifest_path.as_deref(), &start_dir).ok().flatten();
+        (StatusScope::Global, focus_ws)
     } else if let Some(loc) = discover_workspace(opts.manifest_path.as_deref(), &start_dir)? {
         (StatusScope::Workspace, Some(loc))
     } else {
@@ -422,6 +487,8 @@ pub fn inspect_status(
                     disk_chunk_bytes: Observation::skipped(
                         "store is absent; no chunk directory exists on disk",
                     ),
+                    unreferenced_blob_count: None,
+                    unreferenced_blob_bytes: None,
                     tier1_protected_bytes: 0,
                     tier2_protected_bytes: 0,
                     tier3_evictable_bytes: 0,
@@ -430,11 +497,27 @@ pub fn inspect_status(
                 workspaces: Vec::new(),
                 cache: Vec::new(),
                 journals: Vec::new(),
+                incidence_matrix: IncidenceMatrix {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    total_chunk_bytes: 0,
+                },
             }),
         },
         (StatusScope::Global, StoreOpenState::Ready(ro)) => {
-            let global =
-                build_global_status(paths, &ro.catalog, opts.reconcile_disk, warnings)?;
+            let focus_root = workspace_loc
+                .as_ref()
+                .and_then(|loc| loc.lockfile_path.clone())
+                .map(|lockfile_path| RootId::Workspace { lockfile_path });
+            let global = build_global_status(
+                paths,
+                &ro.catalog,
+                cfg.cache_budget_bytes,
+                opts.reconcile_disk,
+                focus_root.as_ref(),
+                opts.max_columns,
+                warnings,
+            )?;
             StatusReport {
                 scope: StatusScope::Global,
                 store: store_summary,
@@ -498,6 +581,9 @@ fn build_workspace_status(
         .map(|p| p.to_string_lossy().into_owned());
 
     let mut artifacts = Vec::with_capacity(names.len());
+    let mut cached_snapshot_ids: Vec<String> = Vec::new();
+    let mut workspace_logical_bytes: u64 = 0;
+
     for name in names {
         let recipe = manifest_opt.as_ref().and_then(|m| m.artifacts.get(&name));
         let locked = lockfile_opt.as_ref().and_then(|lf| lf.find(&name));
@@ -508,56 +594,90 @@ fn build_workspace_status(
             _ => None,
         };
 
-        let (cached, registered_in_store, logical_bytes, distinct_chunk_bytes) = match (cat, locked)
-        {
-            (None, Some(_)) => (
-                Observation::observed(false, ObservationSource::CatalogIndex),
-                Observation::observed(false, ObservationSource::CatalogIndex),
-                None,
-                None,
-            ),
-            (None, None) | (Some(_), None) => (
-                Observation::skipped("artifact is not locked in `loom.lock`"),
-                Observation::skipped("artifact is not locked in `loom.lock`"),
-                None,
-                None,
-            ),
-            (Some(cat), Some(l)) => match TreeDigest::parse_canonical(&l.output.tree_digest) {
-                Err(e) => (
-                    Observation::unreadable(format!("invalid locked tree_digest: {e}")),
-                    Observation::unreadable(format!("invalid locked tree_digest: {e}")),
+        let (cached, registered_in_store, logical_bytes, distinct_chunk_bytes, usage) =
+            match (cat, locked) {
+                (None, Some(_)) => (
+                    Observation::observed(false, ObservationSource::CatalogIndex),
+                    Observation::observed(false, ObservationSource::CatalogIndex),
                     None,
                     None,
+                    UsageFreshness::NeverRecorded,
                 ),
-                Ok(td) => {
-                    let snap_opt = find_catalog_snapshot_by_tree_digest(cat, td)?;
-                    let registered = match &lockfile_path_str {
-                        Some(lp) => is_lockfile_root_registered(cat, lp, &name, td)?,
-                        None => false,
-                    };
-                    match snap_opt {
-                        Some((sid, logical)) => {
-                            let distinct = snapshot_distinct_chunk_bytes(cat, &sid)?;
-                            (
-                                Observation::observed(true, ObservationSource::CatalogIndex),
+                (None, None) | (Some(_), None) => (
+                    Observation::skipped("artifact is not locked in `loom.lock`"),
+                    Observation::skipped("artifact is not locked in `loom.lock`"),
+                    None,
+                    None,
+                    UsageFreshness::NeverRecorded,
+                ),
+                (Some(cat), Some(l)) => match TreeDigest::parse_canonical(&l.output.tree_digest) {
+                    Err(e) => (
+                        Observation::unreadable(format!("invalid locked tree_digest: {e}")),
+                        Observation::unreadable(format!("invalid locked tree_digest: {e}")),
+                        None,
+                        None,
+                        UsageFreshness::NeverRecorded,
+                    ),
+                    Ok(td) => {
+                        let registered_snap = match &lockfile_path_str {
+                            Some(lp) => find_registered_lockfile_snapshot(cat, lp, &name, td)?,
+                            None => None,
+                        };
+                        let registered = registered_snap.is_some();
+                        let snap_opt = match registered_snap {
+                            Some(pair) => Some(pair),
+                            None => find_catalog_snapshot_by_tree_digest(cat, td)?,
+                        };
+                        match snap_opt {
+                            Some((sid, logical)) => {
+                                let distinct = snapshot_distinct_chunk_bytes(cat, &sid)?;
+                                let usage = find_snapshot_usage(cat, &sid)?;
+                                cached_snapshot_ids.push(sid);
+                                workspace_logical_bytes =
+                                    workspace_logical_bytes.saturating_add(logical);
+                                (
+                                    Observation::observed(true, ObservationSource::CatalogIndex),
+                                    Observation::observed(
+                                        registered,
+                                        ObservationSource::CatalogIndex,
+                                    ),
+                                    Some(logical),
+                                    Some(distinct),
+                                    usage,
+                                )
+                            }
+                            None => (
+                                Observation::observed(false, ObservationSource::CatalogIndex),
                                 Observation::observed(registered, ObservationSource::CatalogIndex),
-                                Some(logical),
-                                Some(distinct),
-                            )
+                                None,
+                                None,
+                                UsageFreshness::NeverRecorded,
+                            ),
                         }
-                        None => (
-                            Observation::observed(false, ObservationSource::CatalogIndex),
-                            Observation::observed(registered, ObservationSource::CatalogIndex),
-                            None,
-                            None,
-                        ),
                     }
-                }
+                },
+            };
+
+        let drift_state = match (manifest_status, recipe, locked) {
+            (ObservationStatus::Skipped | ObservationStatus::Unreadable, None, Some(_)) => {
+                ArtifactDriftState::LockfileOnly
+            }
+            (_, Some(_), None) => ArtifactDriftState::Unlocked,
+            (_, None, Some(_)) => ArtifactDriftState::StaleInLockfile,
+            (_, Some(_), Some(_)) if recipe_drifted == Some(true) => {
+                ArtifactDriftState::LockfileDrifted
+            }
+            (_, Some(_), Some(_)) => match (cached.value, registered_in_store.value) {
+                (Some(true), Some(true)) => ArtifactDriftState::Synced,
+                (Some(true), _) => ArtifactDriftState::Unregistered,
+                _ => ArtifactDriftState::NotCached,
             },
+            (_, None, None) => ArtifactDriftState::Unlocked,
         };
 
         artifacts.push(WorkspaceArtifactStatus {
             name,
+            drift_state,
             declared_in_manifest: recipe.is_some(),
             locked_tree_digest,
             recipe_drifted,
@@ -565,8 +685,19 @@ fn build_workspace_status(
             cached,
             logical_bytes,
             distinct_chunk_bytes,
+            usage,
         });
     }
+
+    let storage = match cat {
+        Some(cat) => compute_workspace_storage_accounting(
+            cat,
+            lockfile_path_str.as_deref(),
+            &cached_snapshot_ids,
+            workspace_logical_bytes,
+        )?,
+        None => WorkspaceStorageAccounting::default(),
+    };
 
     Ok(WorkspaceStatus {
         root_dir: loc.root_dir.to_string_lossy().into_owned(),
@@ -580,6 +711,23 @@ fn build_workspace_status(
         lockfile_status,
         lockfile_error,
         artifacts,
+        storage,
+    })
+}
+
+fn find_snapshot_usage(cat: &Catalog, snapshot_id: &str) -> Result<UsageFreshness> {
+    let ts: Option<i64> = cat
+        .conn()
+        .query_row(
+            "SELECT last_used_at FROM usage WHERE snapshot_id = ?1",
+            params![snapshot_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| LoomError::Catalog(e.to_string()))?;
+    Ok(match ts {
+        Some(last_used_at) => UsageFreshness::Recorded { last_used_at },
+        None => UsageFreshness::NeverRecorded,
     })
 }
 
@@ -597,22 +745,24 @@ fn find_catalog_snapshot_by_tree_digest(
         .map_err(|e| LoomError::Catalog(e.to_string()))
 }
 
-fn is_lockfile_root_registered(
+fn find_registered_lockfile_snapshot(
     cat: &Catalog,
     lockfile_path: &str,
     artifact_name: &str,
     td: TreeDigest,
-) -> Result<bool> {
-    let found: Option<i64> = cat
-        .conn()
+) -> Result<Option<(String, u64)>> {
+    cat.conn()
         .query_row(
-            "SELECT 1 FROM lockfile_roots WHERE lockfile_path = ?1 AND artifact_name = ?2 AND tree_digest = ?3 LIMIT 1",
+            "SELECT s.snapshot_id, s.logical_bytes
+             FROM lockfile_roots lr
+             JOIN snapshots s ON s.snapshot_id = lr.snapshot_id
+             WHERE lr.lockfile_path = ?1 AND lr.artifact_name = ?2 AND lr.tree_digest = ?3
+             LIMIT 1",
             params![lockfile_path, artifact_name, td.as_bytes().as_slice()],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
         )
         .optional()
-        .map_err(|e| LoomError::Catalog(e.to_string()))?;
-    Ok(found.is_some())
+        .map_err(|e| LoomError::Catalog(e.to_string()))
 }
 
 fn snapshot_distinct_chunk_bytes(cat: &Catalog, snapshot_id: &str) -> Result<u64> {
@@ -833,14 +983,27 @@ fn compute_tier_disjoint_bytes(
     )
 }
 
-/// Tier-B (or Tier-C with `reconcile_disk = true`) global store status (RFC 0005 §3 & §7).
+/// Tier-B (or Tier-C with `reconcile_disk = true`) global store status powered by
+/// `RetentionAnalysis` (RFC 0005 §3 & §7 + RFC 0006 §2 & §4).
 fn build_global_status(
     paths: &StorePaths,
     cat: &Catalog,
+    cache_budget_bytes: u64,
     reconcile_disk: bool,
+    focus: Option<&RootId>,
+    max_columns: usize,
     warnings: &WarningCollector,
 ) -> Result<GlobalStoreStatus> {
-    let (catalog_chunk_count, catalog_chunk_bytes_val) = load_catalog_chunk_totals(cat)?;
+    let analysis = RetentionAnalysis::load_from_catalog(
+        paths,
+        cat,
+        cache_budget_bytes,
+        AnalysisOptions {
+            scan_unreferenced_blobs: reconcile_disk,
+        },
+        warnings,
+    )?;
+
     let (disk_chunk_count, disk_chunk_bytes) = if reconcile_disk {
         let (cnt, bytes) = scan_disk_chunks(paths)?;
         (
@@ -852,285 +1015,128 @@ fn build_global_status(
         (Observation::skipped(reason), Observation::skipped(reason))
     };
 
-    let mut snap_logical: HashMap<String, (String, u64)> = HashMap::new();
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT snapshot_id, origin, logical_bytes FROM snapshots")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            })
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            let (sid, origin, lb) = r.map_err(|e| LoomError::Catalog(e.to_string()))?;
-            snap_logical.insert(sid, (origin, lb));
-        }
-    }
-    let snap_chunks = load_all_snapshot_chunks(cat)?;
-
-    #[derive(Hash, PartialEq, Eq, Clone)]
-    enum GroupKey {
-        Pin(i64),
-        Journal(String),
-        Workspace(String),
-        Tier3(String),
-    }
-
-    let mut journal_snap_ids: Vec<(String, String)> = Vec::new();
     let mut journals = Vec::new();
     for jp in list_journal_files(&paths.journal_dir)? {
         match read_journal_file(&jp) {
-            Ok(j) => {
-                journal_snap_ids.push((j.op_uuid.clone(), j.snapshot_id.clone()));
-                journals.push(GlobalJournalEntry {
-                    path: jp.to_string_lossy().into_owned(),
-                    op_uuid: Some(j.op_uuid),
-                    observation: StatusObservation {
-                        status: ObservationStatus::Observed,
-                        reason: None,
-                    },
-                });
-            }
-            Err(e) => {
-                let reason = e.to_string();
-                warnings.push(LoomWarning::UnreadableJournal {
-                    path: jp.clone(),
-                    reason: reason.clone(),
-                });
-                journals.push(GlobalJournalEntry {
-                    path: jp.to_string_lossy().into_owned(),
-                    op_uuid: jp
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_owned),
-                    observation: StatusObservation {
-                        status: ObservationStatus::Unreadable,
-                        reason: Some(reason),
-                    },
-                });
-            }
+            Ok(j) => journals.push(GlobalJournalEntry {
+                path: jp.to_string_lossy().into_owned(),
+                op_uuid: Some(j.op_uuid),
+                observation: StatusObservation {
+                    status: ObservationStatus::Observed,
+                    reason: None,
+                },
+            }),
+            Err(e) => journals.push(GlobalJournalEntry {
+                path: jp.to_string_lossy().into_owned(),
+                op_uuid: jp
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned),
+                observation: StatusObservation {
+                    status: ObservationStatus::Unreadable,
+                    reason: Some(e.to_string()),
+                },
+            }),
         }
     }
 
-    let mut pin_rows: Vec<(i64, String, Option<String>, String)> = Vec::new();
-    {
-        let mut stmt = cat
-            .conn()
-            .prepare("SELECT pin_id, snapshot_id, name, state FROM pins ORDER BY name ASC, pin_id ASC")
-            .map_err(|e| LoomError::Catalog(e.to_string()))?;
-        for r in stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(|e| LoomError::Catalog(e.to_string()))?
-        {
-            pin_rows.push(r.map_err(|e| LoomError::Catalog(e.to_string()))?);
-        }
-    }
-
-    let verified_lf = verify_lockfile_roots_with_collector(cat, warnings)?;
-    let mut live_ws_snaps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut tier2_snap_set: HashSet<String> = HashSet::new();
-    for row in &verified_lf.live_rows {
-        live_ws_snaps
-            .entry(row.lockfile_path.clone())
-            .or_default()
-            .push(row.snapshot_id.clone());
-        tier2_snap_set.insert(row.snapshot_id.clone());
-    }
-    let mut stale_ws_paths: BTreeMap<String, usize> = BTreeMap::new();
-    for (lp, _) in &verified_lf.stale_keys {
-        if !live_ws_snaps.contains_key(lp) {
-            *stale_ws_paths.entry(lp.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let mut tier1_snap_set: HashSet<String> = pin_rows.iter().map(|(_, s, _, _)| s.clone()).collect();
-    for (_, jsid) in &journal_snap_ids {
-        tier1_snap_set.insert(jsid.clone());
-    }
-
-    let mut group_chunks: HashMap<GroupKey, HashMap<ChunkDigest, u64>> = HashMap::new();
-    let mut global_chunk_holders: HashMap<ChunkDigest, usize> = HashMap::new();
-
-    for (pin_id, sid, _, _) in &pin_rows {
-        let chunks = snap_chunks.get(sid).cloned().unwrap_or_default();
-        for &cd in chunks.keys() {
-            *global_chunk_holders.entry(cd).or_insert(0) += 1;
-        }
-        group_chunks.insert(GroupKey::Pin(*pin_id), chunks);
-    }
-    for (op_uuid, jsid) in &journal_snap_ids {
-        let already_pinned = pin_rows.iter().any(|(_, s, _, _)| s == jsid);
-        if !already_pinned {
-            let chunks = snap_chunks.get(jsid).cloned().unwrap_or_default();
-            for &cd in chunks.keys() {
-                *global_chunk_holders.entry(cd).or_insert(0) += 1;
-            }
-            group_chunks.insert(GroupKey::Journal(op_uuid.clone()), chunks);
-        }
-    }
-    for (lp, sids) in &live_ws_snaps {
-        let mut ws_chunks: HashMap<ChunkDigest, u64> = HashMap::new();
-        for sid in sids {
-            if let Some(c) = snap_chunks.get(sid) {
-                for (&cd, &len) in c {
-                    ws_chunks.insert(cd, len);
-                }
-            }
-        }
-        for &cd in ws_chunks.keys() {
-            *global_chunk_holders.entry(cd).or_insert(0) += 1;
-        }
-        group_chunks.insert(GroupKey::Workspace(lp.clone()), ws_chunks);
-    }
-
-    let mut tier3_sids: Vec<String> = snap_logical
-        .keys()
-        .filter(|sid| !tier1_snap_set.contains(*sid) && !tier2_snap_set.contains(*sid))
-        .cloned()
-        .collect();
-    tier3_sids.sort();
-    for sid in &tier3_sids {
-        let chunks = snap_chunks.get(sid).cloned().unwrap_or_default();
-        for &cd in chunks.keys() {
-            *global_chunk_holders.entry(cd).or_insert(0) += 1;
-        }
-        group_chunks.insert(GroupKey::Tier3(sid.clone()), chunks);
-    }
-
-    let unique_bytes_for = |key: &GroupKey| -> u64 {
-        group_chunks
-            .get(key)
-            .map(|c| {
-                c.iter()
-                    .filter(|(cd, _)| global_chunk_holders.get(cd).copied().unwrap_or(0) == 1)
-                    .map(|(_, &len)| len)
-                    .sum()
-            })
-            .unwrap_or(0)
-    };
-
-    let (t1_bytes, t2_bytes, t3_bytes) =
-        compute_tier_disjoint_bytes(&snap_chunks, &tier1_snap_set, &tier2_snap_set);
-
-    let mut pins: Vec<GlobalPinEntry> = pin_rows
+    let mut pins: Vec<GlobalPinEntry> = analysis
+        .pins
         .iter()
-        .map(|(pin_id, sid, name, state)| {
-            let logical = snap_logical.get(sid).map(|(_, l)| *l).unwrap_or(0);
-            GlobalPinEntry {
-                name: name.clone(),
-                snapshot_id: sid.clone(),
-                state: state.clone(),
-                logical_bytes: logical,
-                unique_reclaimable_bytes: unique_bytes_for(&GroupKey::Pin(*pin_id)),
-            }
+        .map(|p| GlobalPinEntry {
+            name: p.name.clone(),
+            snapshot_id: p.snapshot_id.clone(),
+            state: p.state.clone(),
+            pinned_at: p.pinned_at,
+            reason: p.reason.clone(),
+            usage: p.usage,
+            logical_bytes: p.partition.logical_bytes,
+            unique_reclaimable_bytes: p.partition.exclusive_bytes,
+            partition: p.partition,
         })
         .collect();
-    for (op_uuid, jsid) in &journal_snap_ids {
-        if !pin_rows.iter().any(|(_, s, _, _)| s == jsid) {
-            let logical = snap_logical.get(jsid).map(|(_, l)| *l).unwrap_or(0);
-            pins.push(GlobalPinEntry {
-                name: Some(format!("<journal:{op_uuid}>")),
-                snapshot_id: jsid.clone(),
-                state: "in_flight".to_owned(),
-                logical_bytes: logical,
-                unique_reclaimable_bytes: unique_bytes_for(&GroupKey::Journal(op_uuid.clone())),
-            });
-        }
-    }
-
-    let mut workspaces: Vec<GlobalWorkspaceEntry> = live_ws_snaps
-        .iter()
-        .map(|(lp, sids)| {
-            let logical: u64 = sids
-                .iter()
-                .filter_map(|s| snap_logical.get(s))
-                .map(|(_, l)| *l)
-                .sum();
-            let (observation, retention) = match verified_lf.unreadable_reasons.get(lp) {
-                Some(reason) => (
-                    StatusObservation {
-                        status: ObservationStatus::Unreadable,
-                        reason: Some(reason.clone()),
-                    },
-                    "retained_conservatively",
-                ),
-                None => (
-                    StatusObservation {
-                        status: ObservationStatus::Observed,
-                        reason: None,
-                    },
-                    "live",
-                ),
-            };
-            GlobalWorkspaceEntry {
-                lockfile_path: lp.clone(),
-                observation,
-                retention,
-                artifact_count: sids.len(),
-                logical_bytes: logical,
-                unique_reclaimable_bytes: unique_bytes_for(&GroupKey::Workspace(lp.clone())),
-            }
-        })
-        .collect();
-    for (lp, count) in stale_ws_paths {
-        workspaces.push(GlobalWorkspaceEntry {
-            lockfile_path: lp,
-            observation: StatusObservation {
-                status: ObservationStatus::Observed,
-                reason: None,
-            },
-            retention: "stale",
-            artifact_count: count,
-            logical_bytes: 0,
-            unique_reclaimable_bytes: 0,
+    for j in &analysis.journals {
+        pins.push(GlobalPinEntry {
+            name: Some(format!("<journal:{}>", j.op_uuid)),
+            snapshot_id: j.snapshot_id.clone(),
+            state: "in_flight".to_owned(),
+            pinned_at: 0,
+            reason: None,
+            usage: UsageFreshness::NeverRecorded,
+            logical_bytes: j.partition.logical_bytes,
+            unique_reclaimable_bytes: j.partition.exclusive_bytes,
+            partition: j.partition,
         });
     }
 
-    let cache: Vec<GlobalCacheEntry> = tier3_sids
+    let workspaces: Vec<GlobalWorkspaceEntry> = analysis
+        .workspaces
         .iter()
-        .map(|sid| {
-            let (origin, logical) = snap_logical
-                .get(sid)
-                .cloned()
-                .unwrap_or_else(|| ("unknown".to_owned(), 0));
-            let band = if origin == "remote_recipe" {
-                "band_a"
+        .map(|w| GlobalWorkspaceEntry {
+            lockfile_path: w.lockfile_path.clone(),
+            observation: match &w.unreadable_reason {
+                Some(reason) => StatusObservation {
+                    status: ObservationStatus::Unreadable,
+                    reason: Some(reason.clone()),
+                },
+                None => StatusObservation {
+                    status: ObservationStatus::Observed,
+                    reason: None,
+                },
+            },
+            retention: w.retention,
+            artifact_count: if w.retention == "stale" {
+                w.stale_artifact_count
             } else {
-                "band_b"
-            };
-            GlobalCacheEntry {
-                snapshot_id: sid.clone(),
-                origin,
-                band,
-                logical_bytes: logical,
-                unique_reclaimable_bytes: unique_bytes_for(&GroupKey::Tier3(sid.clone())),
-            }
+                w.live_artifact_count
+            },
+            stale_artifact_count: w.stale_artifact_count,
+            usage: w.usage,
+            logical_bytes: w.partition.logical_bytes,
+            unique_reclaimable_bytes: w.partition.exclusive_bytes,
+            partition: w.partition,
         })
         .collect();
 
+    let cache: Vec<GlobalCacheEntry> = analysis
+        .cache
+        .iter()
+        .map(|c| GlobalCacheEntry {
+            snapshot_id: c.snapshot_id.clone(),
+            origin: c.origin.clone(),
+            band: match c.band {
+                CacheBand::BandA => "band_a",
+                CacheBand::BandB => "band_b",
+            },
+            usage: c.usage,
+            logical_bytes: c.partition.logical_bytes,
+            unique_reclaimable_bytes: c.partition.exclusive_bytes,
+            partition: c.partition,
+        })
+        .collect();
+
+    let incidence_matrix = analysis.incidence_matrix(focus, max_columns);
+
     Ok(GlobalStoreStatus {
         storage: GlobalStorageStatus {
-            catalog_chunk_count,
+            catalog_chunk_count: analysis.catalog_chunk_count,
             catalog_chunk_bytes: Observation::observed(
-                catalog_chunk_bytes_val,
+                analysis.catalog_chunk_bytes,
                 ObservationSource::CatalogIndex,
             ),
             disk_chunk_count,
             disk_chunk_bytes,
-            tier1_protected_bytes: t1_bytes,
-            tier2_protected_bytes: t2_bytes,
-            tier3_evictable_bytes: t3_bytes,
+            unreferenced_blob_count: analysis.unreferenced_blob_count,
+            unreferenced_blob_bytes: analysis.unreferenced_blob_bytes,
+            tier1_protected_bytes: analysis.tier1_protected_bytes,
+            tier2_protected_bytes: analysis.tier2_protected_bytes,
+            tier3_evictable_bytes: analysis.tier3_evictable_bytes,
         },
         pins,
         workspaces,
         cache,
         journals,
+        incidence_matrix,
     })
 }
 
@@ -1200,6 +1206,9 @@ pub struct GcInspectionReport {
     pub dry_run: bool,
     pub store: StoreSummary,
     pub disk_reconciliation: Observation<DiskReconciliation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub what_if_preview: Option<CleanupPreview>,
+    pub blocked_by_unreadable_journals: Vec<UnreadableJournalSummary>,
     pub tier1_roots: usize,
     pub tier2_live_lockfiles: usize,
     pub stale_lockfile_rows_pruned: usize,
@@ -1245,7 +1254,24 @@ pub fn inspect_gc(
     paths: &StorePaths,
     opts: GcOptions,
     warnings: &WarningCollector,
-) -> Result<InspectionOutcome<GcInspectionReport>> {
+) -> Result<(InspectionOutcome<GcInspectionReport>, Option<LoomError>)> {
+    inspect_gc_with_what_if(paths, opts, &[], warnings)
+}
+
+pub fn inspect_gc_with_what_if(
+    paths: &StorePaths,
+    opts: GcOptions,
+    what_if_drop: &[String],
+    warnings: &WarningCollector,
+) -> Result<(InspectionOutcome<GcInspectionReport>, Option<LoomError>)> {
+    if !what_if_drop.is_empty() && !opts.dry_run {
+        return Err(LoomError::SyncPrecondition {
+            path: paths.root.clone(),
+            reason: "`--what-if-drop` is strictly read-only and requires `--dry-run`".to_owned(),
+            help: Some("Pass `--dry-run` together with `--what-if-drop <root>`.".to_owned()),
+        });
+    }
+
     let cfg = LoomConfig::load_for_store(&paths.root)?;
     let open_state = open_store_readonly(paths)?;
     let store_summary = StoreSummary::from_open_state(paths, &open_state, cfg.cache_budget_bytes);
@@ -1255,73 +1281,142 @@ pub fn inspect_gc(
     }
 
     if matches!(open_state, StoreOpenState::Absent) {
+        if !what_if_drop.is_empty() {
+            return Err(LoomError::NotFound(format!(
+                "retention root `{}` (store is absent)",
+                what_if_drop[0]
+            )));
+        }
         let budget = if opts.prune_cache {
             0
         } else {
             opts.cache_budget_override.unwrap_or(cfg.cache_budget_bytes)
         };
-        return Ok(InspectionOutcome {
+        return Ok((
+            InspectionOutcome {
+                data: GcInspectionReport {
+                    dry_run: opts.dry_run,
+                    store: store_summary,
+                    disk_reconciliation: Observation::skipped(
+                        "store is absent; no chunk directory exists on disk",
+                    ),
+                    what_if_preview: None,
+                    blocked_by_unreadable_journals: Vec::new(),
+                    tier1_roots: 0,
+                    tier2_live_lockfiles: 0,
+                    stale_lockfile_rows_pruned: 0,
+                    tier3_band_a_evicted: 0,
+                    tier3_band_b_evicted: 0,
+                    tier3_retained: 0,
+                    evictable_bytes_before: 0,
+                    evictable_bytes_after: 0,
+                    budget_bytes: budget,
+                    snapshots_removed: 0,
+                    objects_removed: 0,
+                    chunks_removed: 0,
+                    stale_meta_removed: 0,
+                    tmp_files_removed: 0,
+                    bytes_freed: 0,
+                },
+                warnings: warnings.snapshot_sorted(),
+            },
+            None,
+        ));
+    }
+
+    let (report, what_if_preview): (ExtendedGcReport, Option<CleanupPreview>) = if opts.dry_run {
+        // Hold ONE ReadOnlyStore / LOCK_SH across both `what_if_preview` and dry-run GC
+        // so both observe the exact same store snapshot with zero TOCTOU!
+        let StoreOpenState::Ready(mut ro) = open_state else {
+            unreachable!();
+        };
+        let what_if = if !what_if_drop.is_empty() {
+            let analysis = RetentionAnalysis::load_from_catalog(
+                paths,
+                &ro.catalog,
+                cfg.cache_budget_bytes,
+                AnalysisOptions {
+                    scan_unreferenced_blobs: false,
+                },
+                warnings,
+            )?;
+            let mut selected = Vec::new();
+            for spec in what_if_drop {
+                selected.extend(analysis.resolve_drop_spec(spec)?);
+            }
+            Some(analysis.preview_drop(&selected, opts.prune_cache))
+        } else {
+            None
+        };
+        let blob_store =
+            LooseBlobStore::open_readonly(paths.chunks_dir.clone(), paths.tmp_dir.clone());
+        let gc_rep = run_with_collector(warnings, || {
+            run_three_tier_gc_locked(paths, &mut ro.catalog, &blob_store, &opts)
+        })?;
+        (gc_rep, what_if)
+    } else {
+        drop(open_state);
+        let gc_rep = run_with_collector(warnings, || gc_three_tier(paths, opts.clone()))?;
+        (gc_rep, None)
+    };
+
+    let blocked_by_unreadable_journals: Vec<UnreadableJournalSummary> = report
+        .unreadable_journals
+        .iter()
+        .map(summarize_unreadable_journal)
+        .collect();
+    let blocking_err = if !blocked_by_unreadable_journals.is_empty() {
+        Some(LoomError::SyncPrecondition {
+            path: paths.journal_dir.clone(),
+            reason: format!(
+                "{} unreadable sync journal(s) block `loom gc` from deleting chunks",
+                blocked_by_unreadable_journals.len()
+            ),
+            help: Some(
+                "Run `loom recover --dry-run` to inspect damaged journals and resolve them before running `loom gc`."
+                    .to_owned(),
+            ),
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        InspectionOutcome {
             data: GcInspectionReport {
                 dry_run: opts.dry_run,
                 store: store_summary,
-                disk_reconciliation: Observation::skipped(
-                    "store is absent; no chunk directory exists on disk",
+                disk_reconciliation: Observation::observed(
+                    DiskReconciliation {
+                        catalog_chunks_removed: report.catalog_chunks_removed,
+                        catalog_bytes_freed: report.catalog_bytes_freed,
+                        orphan_chunks_removed: report.orphan_chunks_removed,
+                        orphan_bytes_freed: report.orphan_bytes_freed,
+                    },
+                    ObservationSource::DiskWalk,
                 ),
-                tier1_roots: 0,
-                tier2_live_lockfiles: 0,
-                stale_lockfile_rows_pruned: 0,
-                tier3_band_a_evicted: 0,
-                tier3_band_b_evicted: 0,
-                tier3_retained: 0,
-                evictable_bytes_before: 0,
-                evictable_bytes_after: 0,
-                budget_bytes: budget,
-                snapshots_removed: 0,
-                objects_removed: 0,
-                chunks_removed: 0,
-                stale_meta_removed: 0,
-                tmp_files_removed: 0,
-                bytes_freed: 0,
+                what_if_preview,
+                blocked_by_unreadable_journals,
+                tier1_roots: report.tier1_roots,
+                tier2_live_lockfiles: report.tier2_live_lockfiles,
+                stale_lockfile_rows_pruned: report.stale_lockfile_rows_pruned,
+                tier3_band_a_evicted: report.tier3_band_a_evicted,
+                tier3_band_b_evicted: report.tier3_band_b_evicted,
+                tier3_retained: report.tier3_retained,
+                evictable_bytes_before: report.evictable_bytes_before,
+                evictable_bytes_after: report.evictable_bytes_after,
+                budget_bytes: report.budget_bytes,
+                snapshots_removed: report.base.snapshots_removed,
+                objects_removed: report.base.objects_removed,
+                chunks_removed: report.base.chunks_removed,
+                stale_meta_removed: report.base.stale_meta_removed,
+                tmp_files_removed: report.base.tmp_files_removed,
+                bytes_freed: report.base.bytes_freed,
             },
             warnings: warnings.snapshot_sorted(),
-        });
-    }
-    drop(open_state);
-
-    let report: ExtendedGcReport =
-        run_with_collector(warnings, || gc_three_tier(paths, opts.clone()))?;
-
-    Ok(InspectionOutcome {
-        data: GcInspectionReport {
-            dry_run: opts.dry_run,
-            store: store_summary,
-            disk_reconciliation: Observation::observed(
-                DiskReconciliation {
-                    catalog_chunks_removed: report.catalog_chunks_removed,
-                    catalog_bytes_freed: report.catalog_bytes_freed,
-                    orphan_chunks_removed: report.orphan_chunks_removed,
-                    orphan_bytes_freed: report.orphan_bytes_freed,
-                },
-                ObservationSource::DiskWalk,
-            ),
-            tier1_roots: report.tier1_roots,
-            tier2_live_lockfiles: report.tier2_live_lockfiles,
-            stale_lockfile_rows_pruned: report.stale_lockfile_rows_pruned,
-            tier3_band_a_evicted: report.tier3_band_a_evicted,
-            tier3_band_b_evicted: report.tier3_band_b_evicted,
-            tier3_retained: report.tier3_retained,
-            evictable_bytes_before: report.evictable_bytes_before,
-            evictable_bytes_after: report.evictable_bytes_after,
-            budget_bytes: report.budget_bytes,
-            snapshots_removed: report.base.snapshots_removed,
-            objects_removed: report.base.objects_removed,
-            chunks_removed: report.base.chunks_removed,
-            stale_meta_removed: report.base.stale_meta_removed,
-            tmp_files_removed: report.base.tmp_files_removed,
-            bytes_freed: report.base.bytes_freed,
         },
-        warnings: warnings.snapshot_sorted(),
-    })
+        blocking_err,
+    ))
 }
 
 // ============================================================================
@@ -1569,6 +1664,12 @@ pub struct UnpinReport {
     pub target: String,
     pub pins_affected: usize,
     pub snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub other_active_pins: usize,
+    pub distinct_chunk_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_impact: Option<CleanupPreview>,
 }
 
 pub fn inspect_unpin(
@@ -1581,42 +1682,49 @@ pub fn inspect_unpin(
     let open_state = open_store_readonly(paths)?;
     let store_summary = StoreSummary::from_open_state(paths, &open_state, cfg.cache_budget_bytes);
 
-    if dry_run {
-        match open_state {
-            StoreOpenState::Absent => {
-                return Err(LoomError::NotFound(format!("pin `{target}`")));
-            }
-            StoreOpenState::Ready(ro) => {
-                let (pins_affected, snapshot_id) = preview_unpin_target(&ro.catalog, target)?;
-                return Ok(InspectionOutcome {
-                    data: UnpinReport {
-                        dry_run: true,
-                        store: store_summary,
-                        target: target.to_owned(),
-                        pins_affected,
-                        snapshot_id: Some(snapshot_id.to_string()),
-                    },
-                    warnings: warnings.snapshot_sorted(),
-                });
-            }
-            other => return Err(other.into_error(paths).unwrap()),
-        }
-    }
-
     if let Some(err) = open_state.into_error(paths) {
         return Err(err);
     }
-    if matches!(open_state, StoreOpenState::Absent) {
+    let StoreOpenState::Ready(ro) = open_state else {
         return Err(LoomError::NotFound(format!("pin `{target}`")));
-    }
-    let snapshot_id = match &open_state {
-        StoreOpenState::Ready(ro) => preview_unpin_target(&ro.catalog, target)
-            .ok()
-            .map(|(_, sid)| sid.to_string()),
-        _ => None,
     };
-    drop(open_state);
 
+    let target_info = preview_unpin_target(&ro.catalog, target)?;
+    let analysis = RetentionAnalysis::load_from_catalog(
+        paths,
+        &ro.catalog,
+        cfg.cache_budget_bytes,
+        AnalysisOptions {
+            scan_unreferenced_blobs: false,
+        },
+        warnings,
+    )?;
+    let distinct_chunk_bytes = target_info
+        .selected_roots
+        .first()
+        .and_then(|rid| analysis.partition_for(rid))
+        .map(|p| p.distinct_chunk_bytes)
+        .unwrap_or(0);
+    let chunk_impact = analysis.preview_drop(&target_info.selected_roots, false);
+
+    if dry_run {
+        return Ok(InspectionOutcome {
+            data: UnpinReport {
+                dry_run: true,
+                store: store_summary,
+                target: target.to_owned(),
+                pins_affected: target_info.pins_affected,
+                snapshot_id: Some(target_info.snapshot_id.to_string()),
+                reason: target_info.reason,
+                other_active_pins: target_info.other_active_pins,
+                distinct_chunk_bytes,
+                chunk_impact: Some(chunk_impact),
+            },
+            warnings: warnings.snapshot_sorted(),
+        });
+    }
+
+    drop(ro);
     let count = run_with_collector(warnings, || unpin_artifact(paths, target))?;
     Ok(InspectionOutcome {
         data: UnpinReport {
@@ -1624,29 +1732,63 @@ pub fn inspect_unpin(
             store: store_summary,
             target: target.to_owned(),
             pins_affected: count,
-            snapshot_id,
+            snapshot_id: Some(target_info.snapshot_id.to_string()),
+            reason: target_info.reason,
+            other_active_pins: target_info.other_active_pins,
+            distinct_chunk_bytes,
+            chunk_impact: Some(chunk_impact),
         },
         warnings: warnings.snapshot_sorted(),
     })
 }
 
-fn preview_unpin_target(cat: &Catalog, target: &str) -> Result<(usize, SnapshotId)> {
+struct UnpinTargetInfo {
+    pins_affected: usize,
+    snapshot_id: SnapshotId,
+    reason: Option<String>,
+    other_active_pins: usize,
+    selected_roots: Vec<RootId>,
+}
+
+fn preview_unpin_target(cat: &Catalog, target: &str) -> Result<UnpinTargetInfo> {
     if target.starts_with("snap_") {
         let sid = SnapshotId::parse(target)?;
         let existing = cat.list_pins_for_snapshot(&sid)?;
-        let active_count = existing
-            .iter()
+        let active: Vec<_> = existing
+            .into_iter()
             .filter(|p| p.state == crate::meta::PinState::Active)
-            .count();
-        if active_count == 0 {
+            .collect();
+        if active.is_empty() {
             return Err(LoomError::NotFound(format!("active pin for {sid}")));
         }
-        return Ok((active_count, sid));
+        let reason = active.iter().find_map(|p| p.reason.clone());
+        let selected_roots = active
+            .iter()
+            .map(|p| RootId::Pin { pin_id: p.pin_id })
+            .collect();
+        return Ok(UnpinTargetInfo {
+            pins_affected: active.len(),
+            snapshot_id: sid,
+            reason,
+            other_active_pins: 0,
+            selected_roots,
+        });
     }
     let pin = cat
         .get_active_pin_by_name(target)?
         .ok_or_else(|| LoomError::NotFound(format!("pin `{target}`")))?;
-    Ok((1, pin.snapshot_id))
+    let all = cat.list_pins_for_snapshot(&pin.snapshot_id)?;
+    let other_active_pins = all
+        .iter()
+        .filter(|p| p.state == crate::meta::PinState::Active && p.pin_id != pin.pin_id)
+        .count();
+    Ok(UnpinTargetInfo {
+        pins_affected: 1,
+        snapshot_id: pin.snapshot_id,
+        reason: pin.reason,
+        other_active_pins,
+        selected_roots: vec![RootId::Pin { pin_id: pin.pin_id }],
+    })
 }
 
 /// Helper for mapping `WorkspaceLockState` (used by legacy `store_status` callers).

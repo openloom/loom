@@ -149,7 +149,7 @@ fn hex_nibble(b: u8) -> Result<u8> {
 }
 
 /// Canonical `snap_<26-UPPERCASE-ULID>` snapshot identifier.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct SnapshotId(String);
 
 impl SnapshotId {

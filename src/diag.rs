@@ -229,7 +229,7 @@ impl WarningCollector {
             .extend(iter);
     }
 
-    /// Snapshot warnings in deterministic order without draining.
+    /// Snapshot warnings in deterministic order without draining (deduplicating identical events).
     pub fn snapshot_sorted(&self) -> Vec<LoomWarning> {
         let mut out = self
             .warnings
@@ -237,16 +237,18 @@ impl WarningCollector {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         out.sort_by_key(LoomWarning::sort_key);
+        out.dedup();
         out
     }
 
-    /// Consume the collector and return deterministically sorted warnings.
+    /// Consume the collector and return deterministically sorted, deduplicated warnings.
     pub fn into_sorted_vec(self) -> Vec<LoomWarning> {
         let mut out = self
             .warnings
             .into_inner()
             .unwrap_or_else(|p| p.into_inner());
         out.sort_by_key(LoomWarning::sort_key);
+        out.dedup();
         out
     }
 }

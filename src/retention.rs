@@ -105,6 +105,7 @@ pub struct ExtendedGcReport {
     pub catalog_bytes_freed: u64,
     pub orphan_chunks_removed: usize,
     pub orphan_bytes_freed: u64,
+    pub unreadable_journals: Vec<UnreadableJournalEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +676,7 @@ pub(crate) struct LockfileRow {
     pub(crate) artifact_name: String,
     pub(crate) snapshot_id: String,
     pub(crate) tree_digest: TreeDigest,
+    pub(crate) volume_root: Option<String>,
 }
 
 #[derive(Debug)]
@@ -708,11 +710,14 @@ fn verify_lockfile_roots_impl(
     };
     let mut rows = Vec::new();
     {
+        let sql = if cat.schema_version() >= 2 {
+            "SELECT lockfile_path, artifact_name, snapshot_id, tree_digest, volume_root FROM lockfile_roots"
+        } else {
+            "SELECT lockfile_path, artifact_name, snapshot_id, tree_digest, NULL FROM lockfile_roots"
+        };
         let mut stmt = cat
             .conn()
-            .prepare(
-                "SELECT lockfile_path, artifact_name, snapshot_id, tree_digest FROM lockfile_roots",
-            )
+            .prepare(sql)
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
         for r in stmt
             .query_map([], |r| {
@@ -720,11 +725,12 @@ fn verify_lockfile_roots_impl(
                 let an: String = r.get(1)?;
                 let sid: String = r.get(2)?;
                 let td_v: Vec<u8> = r.get(3)?;
-                Ok((lp, an, sid, td_v))
+                let vr: Option<String> = r.get(4)?;
+                Ok((lp, an, sid, td_v, vr))
             })
             .map_err(|e| LoomError::Catalog(e.to_string()))?
         {
-            let (lp, an, sid, td_v) = r.map_err(|e| LoomError::Catalog(e.to_string()))?;
+            let (lp, an, sid, td_v, vr) = r.map_err(|e| LoomError::Catalog(e.to_string()))?;
             let arr: [u8; 32] = td_v.try_into().map_err(|_| {
                 LoomError::Catalog("corrupt tree_digest in lockfile_roots".to_owned())
             })?;
@@ -733,6 +739,7 @@ fn verify_lockfile_roots_impl(
                 artifact_name: an,
                 snapshot_id: sid,
                 tree_digest: TreeDigest(arr),
+                volume_root: vr,
             });
         }
     }
@@ -754,9 +761,26 @@ fn verify_lockfile_roots_impl(
         let p = Path::new(&path_str);
         match fs::read_to_string(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Missing file -> project deleted or moved; mark all rows stale.
-                for r in group {
-                    stale_keys.push((r.lockfile_path, r.artifact_name));
+                // RFC 0006 §5: Check whether the registered volume/mountpoint is absent
+                // before classifying ENOENT as Stale, so disconnected external drives are
+                // retained conservatively instead of pruned!
+                let recorded_vr = group.iter().find_map(|r| r.volume_root.clone());
+                let effective_vr = recorded_vr.or_else(|| crate::catalog::detect_volume_root(p));
+                if let Some(vr) = effective_vr
+                    && !Path::new(&vr).exists()
+                {
+                    let reason = format!("volume `{vr}` is not mounted");
+                    record_warning(crate::diag::LoomWarning::UnreadableLockfile {
+                        path: p.to_path_buf(),
+                        reason: reason.clone(),
+                    });
+                    unreadable_reasons.insert(path_str, reason);
+                    live_rows.extend(group);
+                } else {
+                    // Confirmed missing on a mounted volume -> mark all rows stale.
+                    for r in group {
+                        stale_keys.push((r.lockfile_path, r.artifact_name));
+                    }
                 }
             }
             Err(e) => {
@@ -882,6 +906,7 @@ pub fn gc_three_tier(paths: &StorePaths, opts: GcOptions) -> Result<ExtendedGcRe
                     catalog_bytes_freed: 0,
                     orphan_chunks_removed: 0,
                     orphan_bytes_freed: 0,
+                    unreadable_journals: Vec::new(),
                 });
             }
             crate::catalog::StoreOpenState::Ready(mut ro) => {
@@ -967,10 +992,25 @@ pub(crate) fn run_three_tier_gc_locked(
     };
 
     // 1. Collect Tier 1 roots: live `journal/*.loom-journal` + all `pins` (`active` & `reserved`).
+    // In `--dry-run` mode, record unreadable journals so callers still see the preview + exact
+    // blocker list (RFC 0006 §5); in mutating mode, refuse immediately before deleting anything.
     let mut journal_snap_ids: HashSet<String> = HashSet::new();
+    let mut unreadable_journals: Vec<UnreadableJournalEntry> = Vec::new();
     for jp in list_journal_files(&paths.journal_dir)? {
-        let j = read_journal_file(&jp)?;
-        journal_snap_ids.insert(j.snapshot_id);
+        match read_journal_file(&jp) {
+            Ok(j) => {
+                journal_snap_ids.insert(j.snapshot_id);
+            }
+            Err(e) if opts.dry_run => {
+                let reason = e.to_string();
+                crate::diag::emit_warning(crate::diag::LoomWarning::UnreadableJournal {
+                    path: jp.clone(),
+                    reason: reason.clone(),
+                });
+                unreadable_journals.push(UnreadableJournalEntry { path: jp, reason });
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let mut tier1_snaps: HashSet<String> = journal_snap_ids.clone();
@@ -1434,6 +1474,7 @@ pub(crate) fn run_three_tier_gc_locked(
         catalog_bytes_freed,
         orphan_chunks_removed,
         orphan_bytes_freed,
+        unreadable_journals,
     })
 }
 

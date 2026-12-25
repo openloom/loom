@@ -129,10 +129,29 @@ pub fn ingest_directory(
     source_dir: &Path,
     name: Option<&str>,
 ) -> Result<IngestReport> {
+    ingest_directory_with_reason(paths, source_dir, name, None)
+}
+
+pub fn ingest_directory_with_reason(
+    paths: &StorePaths,
+    source_dir: &Path,
+    name: Option<&str>,
+    reason: Option<&str>,
+) -> Result<IngestReport> {
     let started = Instant::now();
     if let Some(tag) = name {
         validate_identifier(tag)?;
     }
+    if reason.is_some() && name.is_none() {
+        return Err(LoomError::InvalidIdentifier {
+            value: "--reason".to_owned(),
+            reason: "`--reason` requires `--name` on `loom ingest` (unnamed snapshots are Tier 3 cache, not pins)".to_owned(),
+        });
+    }
+    let normalized_reason = match reason {
+        Some(r) => Some(crate::meta::validate_pin_reason(r)?),
+        None => None,
+    };
 
     let meta = fs::symlink_metadata(source_dir)?;
     if !meta.file_type().is_dir() {
@@ -190,6 +209,7 @@ pub fn ingest_directory(
         state: PinState::Active,
         op_uuid: None,
         pinned_at: now,
+        reason: normalized_reason.clone(),
     });
 
     // Strict write-order invariant (RFC 0002 §4): chunks -> durability barrier (.meta or
@@ -1350,9 +1370,22 @@ pub fn pin_artifact(
     raw_ref: &str,
     name: Option<&str>,
 ) -> Result<(SnapshotId, Option<String>)> {
+    pin_artifact_with_reason(paths, raw_ref, name, None)
+}
+
+pub fn pin_artifact_with_reason(
+    paths: &StorePaths,
+    raw_ref: &str,
+    name: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(SnapshotId, Option<String>)> {
     if let Some(tag) = name {
         validate_identifier(tag)?;
     }
+    let normalized_reason = match reason {
+        Some(r) => Some(crate::meta::validate_pin_reason(r)?),
+        None => None,
+    };
     let parsed = parse_ref(raw_ref)?;
     if !parsed.subpath.is_empty() {
         return Err(LoomError::InvalidRef {
@@ -1424,6 +1457,7 @@ pub fn pin_artifact(
         state: PinState::Active,
         op_uuid: None,
         pinned_at: now,
+        reason: normalized_reason.clone(),
     };
 
     // Build full updated pin set and write `.meta` atomically FIRST!
@@ -1435,6 +1469,7 @@ pub fn pin_artifact(
             state: p.state,
             op_uuid: p.op_uuid,
             pinned_at: p.pinned_at,
+            reason: p.reason,
         })
         .collect();
     all_pins.push(new_pin.clone());
@@ -1446,8 +1481,8 @@ pub fn pin_artifact(
     // Commit SQLite LAST.
     cat.conn_mut()
         .execute(
-            "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at) VALUES (?1, ?2, 'active', NULL, ?3)",
-            params![snapshot_id.as_str(), name, now],
+            "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at, reason) VALUES (?1, ?2, 'active', NULL, ?3, ?4)",
+            params![snapshot_id.as_str(), name, now, normalized_reason.as_deref()],
         )
         .map_err(|e| LoomError::Catalog(e.to_string()))?;
 
@@ -1474,6 +1509,7 @@ pub fn unpin_artifact(paths: &StorePaths, target: &str) -> Result<usize> {
                 state: p.state,
                 op_uuid: p.op_uuid,
                 pinned_at: p.pinned_at,
+                reason: p.reason,
             })
             .collect();
 
@@ -1513,6 +1549,7 @@ pub fn unpin_artifact(paths: &StorePaths, target: &str) -> Result<usize> {
             state: p.state,
             op_uuid: p.op_uuid,
             pinned_at: p.pinned_at,
+            reason: p.reason,
         })
         .collect();
 

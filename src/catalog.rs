@@ -16,7 +16,76 @@ use crate::wire::{
     TreeEntryKind,
 };
 
-pub const SCHEMA_USER_VERSION: i32 = 1;
+pub const SCHEMA_USER_VERSION: i32 = 2;
+
+/// Detect whether `path` resides strictly inside a removable/external volume root whose
+/// absence indicates an unmounted volume rather than a deleted project directory (RFC 0006 §5).
+/// Always ensures the returned volume root is a strict ancestor of `path` (at least one
+/// non-empty trailing component follows the volume root).
+pub fn detect_volume_root(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    // macOS external/removable volumes: `/Volumes/<name>/...`
+    if let Some(rest) = s.strip_prefix("/Volumes/") {
+        let mut parts = rest.split('/');
+        if let (Some(vol), Some(child)) = (parts.next(), parts.next())
+            && !vol.is_empty()
+            && !child.is_empty()
+        {
+            return Some(format!("/Volumes/{vol}"));
+        }
+    }
+    // Linux removable mounts: `/mnt/<name>/...`, `/media/<user>/<name>/...`, `/run/media/<user>/<name>/...`
+    if let Some(rest) = s.strip_prefix("/mnt/") {
+        let mut parts = rest.split('/');
+        if let (Some(vol), Some(child)) = (parts.next(), parts.next())
+            && !vol.is_empty()
+            && !child.is_empty()
+        {
+            return Some(format!("/mnt/{vol}"));
+        }
+    }
+    for prefix in ["/run/media/", "/media/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let mut parts = rest.split('/');
+            if let (Some(a), Some(b), Some(child)) = (parts.next(), parts.next(), parts.next())
+                && !a.is_empty()
+                && !b.is_empty()
+                && !child.is_empty()
+            {
+                return Some(format!("{prefix}{a}/{b}"));
+            }
+        }
+    }
+    // Windows drive roots (`E:\...` or `\\?\E:\...`) and UNC shares (`\\server\share\...`).
+    let win_raw = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|u| format!(r"\\{u}"))
+        .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned());
+    if let Some(unc) = win_raw.strip_prefix(r"\\") {
+        let mut parts = unc.split('\\');
+        if let (Some(server), Some(share), Some(child)) = (parts.next(), parts.next(), parts.next())
+            && !server.is_empty()
+            && !share.is_empty()
+            && !child.is_empty()
+        {
+            return Some(format!(r"\\{server}\{share}"));
+        }
+    } else {
+        let bytes = win_raw.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            // Treat non-C: drive letters as external/removable volume roots.
+            if drive != 'C' {
+                return Some(format!(r"{drive}:\"));
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone)]
 pub struct StorePaths {
@@ -165,6 +234,7 @@ pub struct PinRow {
     pub state: PinState,
     pub op_uuid: Option<String>,
     pub pinned_at: i64,
+    pub reason: Option<String>,
 }
 
 pub struct Catalog {
@@ -541,6 +611,21 @@ impl Catalog {
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_USER_VERSION};"))
                 .map_err(|e| LoomError::Catalog(e.to_string()))?;
             self.schema_version = SCHEMA_USER_VERSION;
+        } else if ver == 1 {
+            // Additive v1 -> v2 migration (RFC 0006 §5) inside one transaction.
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            tx.execute_batch(
+                "ALTER TABLE pins ADD COLUMN reason TEXT;
+                 ALTER TABLE lockfile_roots ADD COLUMN volume_root TEXT;
+                 PRAGMA user_version = 2;",
+            )
+            .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| LoomError::Catalog(e.to_string()))?;
+            self.schema_version = SCHEMA_USER_VERSION;
         } else {
             self.schema_version = ver;
         }
@@ -659,13 +744,15 @@ impl Catalog {
     }
 
     pub fn get_active_pin_by_name(&self, name: &str) -> Result<Option<PinRow>> {
+        let sql = if self.schema_version >= 2 {
+            "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at, reason
+             FROM pins WHERE name = ?1 AND state = 'active'"
+        } else {
+            "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at, NULL
+             FROM pins WHERE name = ?1 AND state = 'active'"
+        };
         self.conn
-            .query_row(
-                "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at
-                 FROM pins WHERE name = ?1 AND state = 'active'",
-                params![name],
-                row_to_pin,
-            )
+            .query_row(sql, params![name], row_to_pin)
             .optional()
             .map_err(|e| LoomError::Catalog(e.to_string()))
     }
@@ -683,12 +770,16 @@ impl Catalog {
     }
 
     pub fn list_pins_for_snapshot(&self, snapshot_id: &SnapshotId) -> Result<Vec<PinRow>> {
+        let sql = if self.schema_version >= 2 {
+            "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at, reason
+             FROM pins WHERE snapshot_id = ?1 ORDER BY pin_id ASC"
+        } else {
+            "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at, NULL
+             FROM pins WHERE snapshot_id = ?1 ORDER BY pin_id ASC"
+        };
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT pin_id, snapshot_id, name, state, op_uuid, pinned_at
-                 FROM pins WHERE snapshot_id = ?1 ORDER BY pin_id ASC",
-            )
+            .prepare(sql)
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
         let rows = stmt
             .query_map(params![snapshot_id.as_str()], row_to_pin)
@@ -766,6 +857,7 @@ impl Catalog {
                     state: r.state,
                     op_uuid: r.op_uuid,
                     pinned_at: r.pinned_at,
+                    reason: r.reason,
                 })
                 .collect(),
         };
@@ -879,16 +971,18 @@ impl Catalog {
         }
 
         let now = unix_now();
+        let volume_root = detect_volume_root(lockfile_path);
         self.conn
             .execute(
                 "INSERT INTO lockfile_roots
-                 (lockfile_path, artifact_name, snapshot_id, tree_kind, tree_digest, recipe_digest, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (lockfile_path, artifact_name, snapshot_id, tree_kind, tree_digest, recipe_digest, last_seen_at, volume_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(lockfile_path, artifact_name) DO UPDATE SET
                    snapshot_id = excluded.snapshot_id,
                    tree_digest = excluded.tree_digest,
                    recipe_digest = excluded.recipe_digest,
-                   last_seen_at = excluded.last_seen_at",
+                   last_seen_at = excluded.last_seen_at,
+                   volume_root = excluded.volume_root",
                 params![
                     path_str.as_ref(),
                     artifact_name,
@@ -896,7 +990,8 @@ impl Catalog {
                     KIND_TREE,
                     tree_digest.as_bytes().as_slice(),
                     recipe_digest_bytes.as_slice(),
-                    now
+                    now,
+                    volume_root.as_deref()
                 ],
             )
             .map_err(|e| LoomError::Catalog(e.to_string()))?;
@@ -1022,6 +1117,7 @@ impl Catalog {
         snapshot_id: &SnapshotId,
         name: &str,
         op_uuid: &str,
+        reason: Option<&str>,
     ) -> Result<()> {
         let tx = self
             .conn
@@ -1043,8 +1139,8 @@ impl Catalog {
                 .map_err(|e| LoomError::Catalog(e.to_string()))?;
             if exists == 0 {
                 tx.execute(
-                    "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at) VALUES (?1, ?2, 'active', NULL, ?3)",
-                    params![snapshot_id.as_str(), name, unix_now()],
+                    "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at, reason) VALUES (?1, ?2, 'active', NULL, ?3, ?4)",
+                    params![snapshot_id.as_str(), name, unix_now(), reason],
                 )
                 .map_err(|e| LoomError::Catalog(e.to_string()))?;
             }
@@ -1195,6 +1291,7 @@ pub fn rebuild_catalog(paths: &StorePaths, _lock: &ExclusiveLock) -> Result<Rebu
                         state: PinState::Reserved,
                         op_uuid: Some(j.op_uuid.clone()),
                         pinned_at: j.created_at_unix,
+                        reason: None,
                     };
                     insert_pin_tx(&tx, &export.snapshot_id, &pin)?;
                     report.reserved_pins_replayed += 1;
@@ -1401,13 +1498,14 @@ fn insert_pin_tx(
     pin: &MetaPin,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO pins (snapshot_id, name, state, op_uuid, pinned_at, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             snapshot_id.as_str(),
             pin.name.as_deref(),
             pin.state.as_str(),
             pin.op_uuid.as_deref(),
-            pin.pinned_at
+            pin.pinned_at,
+            pin.reason.as_deref()
         ],
     )
     .map_err(|e| {
@@ -1496,6 +1594,7 @@ fn row_to_pin(r: &rusqlite::Row<'_>) -> rusqlite::Result<PinRow> {
     let state_str: String = r.get(3)?;
     let op_uuid: Option<String> = r.get(4)?;
     let pinned_at: i64 = r.get(5)?;
+    let reason: Option<String> = r.get(6)?;
     let snapshot_id = SnapshotId::parse(&sid_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, e.to_string().into())
     })?;
@@ -1509,6 +1608,7 @@ fn row_to_pin(r: &rusqlite::Row<'_>) -> rusqlite::Result<PinRow> {
         state,
         op_uuid,
         pinned_at,
+        reason,
     })
 }
 
@@ -1581,7 +1681,8 @@ CREATE TABLE pins (
     name        TEXT    UNIQUE,
     state       TEXT    NOT NULL CHECK (state IN ('reserved', 'active')),
     op_uuid     TEXT,
-    pinned_at   INTEGER NOT NULL
+    pinned_at   INTEGER NOT NULL,
+    reason      TEXT
 );
 CREATE INDEX idx_pins_snapshot ON pins (snapshot_id);
 CREATE INDEX idx_pins_op_uuid  ON pins (op_uuid);
@@ -1594,6 +1695,7 @@ CREATE TABLE lockfile_roots (
     tree_digest   BLOB    NOT NULL CHECK (length(tree_digest) = 32),
     recipe_digest BLOB    NOT NULL CHECK (length(recipe_digest) = 32),
     last_seen_at  INTEGER NOT NULL,
+    volume_root   TEXT,
     PRIMARY KEY (lockfile_path, artifact_name),
     FOREIGN KEY (tree_kind, tree_digest) REFERENCES objects(kind, digest)
 );

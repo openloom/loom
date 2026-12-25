@@ -9,6 +9,7 @@ rust-version = "1.89"
 anstyle = "1.0"
 blake3 = { version = "1.8", features = ["rayon"] }
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+crossterm = "0.28"
 dirs = "7.0"
 fastcdc = "5.0"
 flate2 = "1.1"

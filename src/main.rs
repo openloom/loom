@@ -6,20 +6,26 @@ use anstyle::{AnsiColor, Style};
 use clap::{Parser, Subcommand, builder::Styles};
 use serde::Serialize;
 
-use loom::catalog::{StorePaths, rebuild_catalog};
+use loom::accounting::{
+    AnalysisOptions, DEFAULT_MAX_INCIDENCE_COLUMNS, RetentionAnalysis, format_age_secs,
+};
+use loom::catalog::{StorePaths, rebuild_catalog, unix_now};
 use loom::diag::{WarningCollector, install_default_warning_handler};
 use loom::error::LoomError;
 use loom::inspect::{
-    JsonEnvelope, ObservationStatus, StatusOptions, StatusScope, inspect_gc, inspect_recover,
-    inspect_status, inspect_unpin, inspect_verify,
+    JsonEnvelope, ObservationStatus, StatusOptions, StatusScope, inspect_gc_with_what_if,
+    inspect_recover, inspect_status, inspect_unpin, inspect_verify,
 };
 use loom::journal::SwapStrategy;
-use loom::ops::{CheckoutOptions, checkout, ingest_directory, pin_artifact};
+use loom::ops::{
+    CheckoutOptions, checkout, ingest_directory_with_reason, pin_artifact_with_reason,
+};
 use loom::recipe::{format_bytes, parse_byte_size};
 use loom::retention::{
     FetchOptions, GcOptions, LockOptions, fetch_manifest, lock_manifest,
 };
 use loom::sync::{SyncOptions, sync_directory};
+use loom::tui::run_interactive_cleanup_preview;
 
 const ROOT_HELP_TEMPLATE: &str = "\
 {about-with-newline}
@@ -115,6 +121,9 @@ enum Command {
         /// Pin the ingested snapshot under a durable Tier 1 name
         #[arg(long)]
         name: Option<String>,
+        /// Optional human reason for this Tier 1 pin (requires `--name`)
+        #[arg(long, requires = "name")]
+        reason: Option<String>,
     },
     /// Materialize an artifact (or subtree `<ref>[:<subpath>]`) as ordinary independent files
     Checkout {
@@ -142,6 +151,9 @@ enum Command {
         /// Pin the synced snapshot under a durable Tier 1 name
         #[arg(long)]
         name: Option<String>,
+        /// Optional human reason for this Tier 1 pin (requires `--name`)
+        #[arg(long, requires = "name")]
+        reason: Option<String>,
         /// Allow dropping non-portable host metadata (ACLs, xattrs, alternate streams, restricted modes); each drop is logged
         #[arg(long)]
         allow_lossy_metadata: bool,
@@ -153,27 +165,36 @@ enum Command {
         /// Optional unique human-readable pin name
         #[arg(long)]
         name: Option<String>,
+        /// Optional human reason explaining why this Tier 1 pin exists
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Remove a Tier 1 pin so unshared chunks become eligible for GC
     Unpin {
         /// Pin name or `snap_<ULID>`
         target: String,
-        /// Preview which pin(s) would be removed without modifying the store
+        /// Preview which pin(s) and chunk bytes would be affected without modifying the store
         #[arg(long)]
         dry_run: bool,
     },
     /// Inspect workspace artifact cache state, pins, workspaces, and store usage
     #[command(alias = "cache")]
     Status {
-        /// Show the global store view (all pins, workspaces, cache entries, and journals)
+        /// Show the global store view (all pins, workspaces, cache entries, and incidence matrix)
         #[arg(long)]
         all: bool,
         /// Path to `loom.toml` (defaults to nearest enclosing `loom.toml` / `loom.lock`)
         #[arg(long)]
         manifest: Option<PathBuf>,
         /// Walk `chunks/` on disk to observe physical blob totals alongside catalog totals
-        #[arg(long)]
+        #[arg(long, alias = "scan-blobs")]
         reconcile_disk: bool,
+        /// Maximum number of columns in the `--all` shared chunk-set incidence matrix
+        #[arg(long, default_value_t = DEFAULT_MAX_INCIDENCE_COLUMNS)]
+        max_columns: usize,
+        /// Do not truncate column labels in the `--all` incidence matrix
+        #[arg(long)]
+        no_truncate: bool,
     },
     /// Verify catalog objects, chunk blobs, and `.meta` exports against BLAKE3 digests
     Verify,
@@ -188,6 +209,12 @@ enum Command {
         /// Evict all Tier 3 snapshots down to 0 bytes (preserving Tier 1 pins & Tier 2 live lockfiles)
         #[arg(long)]
         prune_cache: bool,
+        /// Hypothetically drop one or more roots (`pin:<name>`, `snap_<ULID>`, `loom.lock` path, or `cache`) during `--dry-run`
+        #[arg(long = "what-if-drop", value_name = "ROOT", requires = "dry_run")]
+        what_if_drop: Vec<String>,
+        /// Launch the read-only interactive terminal "what-if" cleanup selector (never mutates files)
+        #[arg(short = 'i', long = "interactive", conflicts_with_all = ["what_if_drop"])]
+        interactive: bool,
     },
     /// Inspect or resume interrupted `loom sync` journals
     Recover {
@@ -362,8 +389,18 @@ fn run_command(
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ingest { source, name } => {
-            let r = ingest_directory(paths, &source, name.as_deref()).map_err(map_err)?;
+        Command::Ingest {
+            source,
+            name,
+            reason,
+        } => {
+            let r = ingest_directory_with_reason(
+                paths,
+                &source,
+                name.as_deref(),
+                reason.as_deref(),
+            )
+            .map_err(map_err)?;
             println!("Snapshot: {}", r.snapshot_id);
             println!("Tree:     {}", r.root_tree_digest);
             if let Some(ref tag) = r.pin_name {
@@ -425,6 +462,7 @@ fn run_command(
         Command::Sync {
             dir,
             name,
+            reason,
             allow_lossy_metadata,
         } => {
             let r = sync_directory(
@@ -432,6 +470,7 @@ fn run_command(
                 &dir,
                 SyncOptions {
                     name,
+                    reason,
                     allow_lossy_metadata,
                     ..Default::default()
                 },
@@ -463,8 +502,14 @@ fn run_command(
             );
             Ok(ExitCode::SUCCESS)
         }
-        Command::Pin { reference, name } => {
-            let (sid, pin_name) = pin_artifact(paths, &reference, name.as_deref()).map_err(map_err)?;
+        Command::Pin {
+            reference,
+            name,
+            reason,
+        } => {
+            let (sid, pin_name) =
+                pin_artifact_with_reason(paths, &reference, name.as_deref(), reason.as_deref())
+                    .map_err(map_err)?;
             match pin_name {
                 Some(n) => println!("Pinned {sid} as `{n}` (Tier 1 durable)."),
                 None => println!("Pinned {sid} (Tier 1 durable)."),
@@ -484,14 +529,46 @@ fn run_command(
                 let r = &outcome.data;
                 if r.dry_run {
                     println!(
-                        "Dry run: would remove {} Tier 1 pin(s) for `{}`{}.",
-                        r.pins_affected,
+                        "Dry run: removing Tier 1 pin `{}` ({} pin(s){})",
                         r.target,
+                        r.pins_affected,
                         r.snapshot_id
                             .as_deref()
-                            .map(|s| format!(" ({s})"))
+                            .map(|s| format!(", {s}"))
                             .unwrap_or_default()
                     );
+                    if let Some(ref reason) = r.reason {
+                        println!("  Reason: \"{reason}\"");
+                    }
+                    println!(
+                        "  Other active pins on this snapshot: {}",
+                        if r.other_active_pins == 0 {
+                            "none".to_owned()
+                        } else {
+                            r.other_active_pins.to_string()
+                        }
+                    );
+                    if let Some(ref impact) = r.chunk_impact {
+                        println!(
+                            "\nChunk impact if unpinned (distinct stored chunks: {}):",
+                            format_bytes(r.distinct_chunk_bytes)
+                        );
+                        println!(
+                            "  Newly unreachable (eligible for `loom gc`): {:>10}",
+                            format_bytes(impact.newly_unreachable_bytes)
+                        );
+                        println!(
+                            "  Newly demoted to Tier 3 cache:              {:>10}",
+                            format_bytes(impact.newly_demoted_to_cache_bytes)
+                        );
+                        println!(
+                            "  Still protected by other roots:             {:>10} ({} root(s))",
+                            format_bytes(impact.still_protected_bytes),
+                            impact.blocking_protected_roots.len()
+                        );
+                    }
+                    println!("\nNo pins or files were modified. Run without `--dry-run` followed by `loom gc` to remove chunks.");
+                    println!("Note: Deleting chunk blobs does not guarantee immediate OS free space if CoW checkouts still hold those extents.");
                 } else {
                     println!(
                         "Removed {} Tier 1 pin(s) for `{}`.",
@@ -505,6 +582,8 @@ fn run_command(
             all,
             manifest,
             reconcile_disk,
+            max_columns,
+            no_truncate,
         } => {
             let warnings = WarningCollector::new();
             let outcome = inspect_status(
@@ -514,6 +593,7 @@ fn run_command(
                     manifest_path: manifest,
                     start_dir: None,
                     reconcile_disk,
+                    max_columns,
                 },
                 &warnings,
             )
@@ -524,7 +604,7 @@ fn run_command(
                 for w in &outcome.warnings {
                     eprintln!("{w}");
                 }
-                print_status_human(&outcome.data);
+                print_status_human(&outcome.data, no_truncate);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -550,13 +630,50 @@ fn run_command(
             dry_run,
             cache_budget,
             prune_cache,
+            what_if_drop,
+            interactive,
         } => {
+            if interactive {
+                if json_mode {
+                    return Err((
+                        Vec::new(),
+                        LoomError::SyncPrecondition {
+                            path: paths.root.clone(),
+                            reason: "`loom gc --interactive` cannot be combined with `--json`"
+                                .to_owned(),
+                            help: Some(
+                                "Use `loom gc --dry-run --what-if-drop <root>... --json` instead."
+                                    .to_owned(),
+                            ),
+                        },
+                    ));
+                }
+                let warnings = WarningCollector::new();
+                let analysis = RetentionAnalysis::load(
+                    paths,
+                    AnalysisOptions {
+                        scan_unreferenced_blobs: false,
+                    },
+                    &warnings,
+                )
+                .map_err(|e| (warnings.snapshot_sorted(), e))?;
+                for w in warnings.snapshot_sorted() {
+                    eprintln!("{w}");
+                }
+                if let Some(summary) =
+                    run_interactive_cleanup_preview(&analysis).map_err(map_err)?
+                {
+                    println!("{summary}");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let budget_override = match cache_budget {
                 Some(ref s) => Some(parse_byte_size(s).map_err(map_err)?),
                 None => None,
             };
             let warnings = WarningCollector::new();
-            let outcome = inspect_gc(
+            let (outcome, blocking_err) = inspect_gc_with_what_if(
                 paths,
                 GcOptions {
                     dry_run,
@@ -564,11 +681,19 @@ fn run_command(
                     prune_cache,
                     ..Default::default()
                 },
+                &what_if_drop,
                 &warnings,
             )
             .map_err(|e| (warnings.snapshot_sorted(), e))?;
             if json_mode {
+                if let Some(err) = blocking_err {
+                    let code = err.exit_code();
+                    let env = JsonEnvelope::err("gc", Some(outcome.data), outcome.warnings, &err);
+                    emit_json(&env);
+                    return Ok(ExitCode::from(code));
+                }
                 emit_json(&JsonEnvelope::ok("gc", outcome));
+                return Ok(ExitCode::SUCCESS);
             } else {
                 for w in &outcome.warnings {
                     eprintln!("{w}");
@@ -609,6 +734,43 @@ fn run_command(
                     format_bytes(r.bytes_freed),
                     r.stale_meta_removed,
                 );
+                if !r.blocked_by_unreadable_journals.is_empty() {
+                    println!("\nAttention — Unreadable Sync Journals (real `loom gc` will refuse to delete chunks until resolved):");
+                    for j in &r.blocked_by_unreadable_journals {
+                        println!("  {} ({})", j.path, j.reason);
+                    }
+                }
+                if let Some(ref preview) = r.what_if_preview {
+                    println!(
+                        "\nWhat-if union drop ({} root(s){}):",
+                        preview.selected_roots.len(),
+                        if preview.prune_cache {
+                            " + prune cache"
+                        } else {
+                            ""
+                        }
+                    );
+                    println!(
+                        "  Newly unreachable (eligible for `loom gc`): {:>10} ({} chunks)",
+                        format_bytes(preview.newly_unreachable_bytes),
+                        preview.newly_unreachable_chunks
+                    );
+                    println!(
+                        "  Newly demoted to Tier 3 cache:              {:>10}",
+                        format_bytes(preview.newly_demoted_to_cache_bytes)
+                    );
+                    println!(
+                        "  Still protected outside selection:          {:>10} ({} root(s))",
+                        format_bytes(preview.still_protected_bytes),
+                        preview.blocking_protected_roots.len()
+                    );
+                }
+                if r.dry_run {
+                    println!("Note: Deleting chunk blobs removes the store's copy; OS free space may lag if CoW checkouts still hold those extents.");
+                }
+                if let Some(err) = blocking_err {
+                    return Err((Vec::new(), err));
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -735,7 +897,8 @@ fn run_command(
     }
 }
 
-fn print_status_human(report: &loom::inspect::StatusReport) {
+fn print_status_human(report: &loom::inspect::StatusReport, no_truncate: bool) {
+    let now = unix_now();
     match report.scope {
         StatusScope::Workspace => {
             if let Some(ws) = &report.workspace {
@@ -758,46 +921,54 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                 };
                 println!("  Manifest: {manifest_desc}");
                 println!("  Lockfile: {lock_desc}");
-                println!(
-                    "Store: {} ({})",
-                    report.store.root, report.store.state
-                );
+                println!("Store: {} ({})", report.store.root, report.store.state);
+
                 if ws.artifacts.is_empty() {
                     println!("\nArtifacts: (none)");
                 } else {
                     println!("\nArtifacts ({}):", ws.artifacts.len());
                     for a in &ws.artifacts {
-                        let cache_label = match (a.cached.status, a.cached.value) {
-                            (ObservationStatus::Observed, Some(true)) => "cached",
-                            (ObservationStatus::Observed, Some(false)) => "not cached",
-                            (ObservationStatus::Skipped, _) => "unlocked",
-                            (ObservationStatus::Unreadable, _) => "unreadable",
-                            _ => "unknown",
-                        };
-                        let drift_suffix = if a.recipe_drifted == Some(true) {
-                            " [drifted]"
-                        } else if ws.manifest_status == ObservationStatus::Observed
-                            && !a.declared_in_manifest
-                        {
-                            " [stale in lockfile]"
-                        } else {
-                            ""
-                        };
+                        let drift_label = a.drift_state.human_label();
                         let size_info = match (a.logical_bytes, a.distinct_chunk_bytes) {
                             (Some(lb), Some(db)) => format!(
-                                "  files: {:>10}  distinct chunks: {:>10}",
+                                "  files: {:>10}  distinct: {:>10}  last recorded checkout: {}",
                                 format_bytes(lb),
-                                format_bytes(db)
+                                format_bytes(db),
+                                a.usage.format_relative(now),
                             ),
                             _ => String::new(),
                         };
-                        println!(
-                            "  {:<20} {cache_label:<11}{drift_suffix}{size_info}",
-                            a.name
-                        );
+                        println!("  {:<20} {:<17}{size_info}", a.name, drift_label);
                     }
                 }
-                println!("\nRun `loom status --all` to inspect all pins, workspaces, and cache entries.");
+
+                let part = &ws.storage.partition;
+                if part.distinct_chunk_bytes > 0 || part.logical_bytes > 0 {
+                    println!("\nWorkspace Storage (currently locked snapshots in local store):");
+                    println!(
+                        "  Files if checked out:            {:>10}",
+                        format_bytes(part.logical_bytes)
+                    );
+                    println!(
+                        "  Distinct stored chunks:          {:>10}",
+                        format_bytes(part.distinct_chunk_bytes)
+                    );
+                    println!(
+                        "    Shared with other protected:   {:>10}  ({} other protected root(s); run `loom status --all` to list)",
+                        format_bytes(part.shared_with_protected_bytes),
+                        ws.storage.other_protected_holder_count,
+                    );
+                    println!(
+                        "    Shared only with cache:        {:>10}  (demotes to Tier 3 if workspace is dropped)",
+                        format_bytes(part.shared_with_cache_only_bytes)
+                    );
+                    println!(
+                        "    Only used here:                {:>10}  (immediately eligible for `loom gc` if dropped)",
+                        format_bytes(part.exclusive_bytes)
+                    );
+                }
+                println!("\nNote: Chunk bytes measure stored payloads, not OS blocks; CoW checkouts may still hold extents after `loom gc`.");
+                println!("Run `loom status --all` to inspect all pins, workspaces, and the shared chunk-set matrix.");
             }
         }
         StatusScope::StoreSummary => {
@@ -818,12 +989,12 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                     _ => " (catalog index; disk not scanned)".to_owned(),
                 };
                 println!(
-                    "Stored chunk data: {} chunks ({}){disk_note}",
+                    "Catalog-indexed chunks: {} chunks ({}){disk_note}",
                     s.catalog_chunk_count,
                     format_bytes(cat_bytes),
                 );
                 println!(
-                    "  Pins: {} ({}) | Workspaces (excl. pins): {} ({}) | Cache: {} ({} snapshots) / {} budget",
+                    "  Pins: {} ({}) | Workspaces (excl. pins): {} ({}) | Cache (excl. Tier 1-2): {} ({} snapshots) / {} budget",
                     format_bytes(s.tier1_protected_bytes),
                     s.pin_count,
                     format_bytes(s.tier2_protected_bytes),
@@ -838,6 +1009,7 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                         s.unreadable_journal_count
                     );
                 }
+                println!("Note: Chunk bytes measure stored payloads, not OS blocks; CoW checkouts may still hold extents after `loom gc`.");
                 println!(
                     "No `loom.toml` or `loom.lock` found here. Run `loom status --all` to list all pins and workspaces."
                 );
@@ -854,53 +1026,96 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
             }
             if let Some(g) = &report.global {
                 let cat_bytes = g.storage.catalog_chunk_bytes.value.unwrap_or(0);
-                let disk_note = match (g.storage.disk_chunk_bytes.status, g.storage.disk_chunk_bytes.value) {
+                let disk_note = match (
+                    g.storage.disk_chunk_bytes.status,
+                    g.storage.disk_chunk_bytes.value,
+                ) {
                     (ObservationStatus::Observed, Some(b)) => {
-                        format!(" | On disk: {}", format_bytes(b))
+                        let orphan_note = match (
+                            g.storage.unreferenced_blob_count,
+                            g.storage.unreferenced_blob_bytes,
+                        ) {
+                            (Some(cnt), Some(ob)) if cnt > 0 => {
+                                format!(", {cnt} unreferenced on disk ({})", format_bytes(ob))
+                            }
+                            _ => String::new(),
+                        };
+                        format!(" | On disk: {}{orphan_note}", format_bytes(b))
                     }
                     _ => " (catalog index; disk not scanned)".to_owned(),
                 };
                 println!(
-                    "Stored chunk data: {} chunks ({}){disk_note} | Pins: {} | Workspaces: {} | Cache: {} / {} budget",
+                    "Catalog-indexed chunks: {} chunks ({}){disk_note}",
                     g.storage.catalog_chunk_count,
                     format_bytes(cat_bytes),
-                    format_bytes(g.storage.tier1_protected_bytes),
-                    format_bytes(g.storage.tier2_protected_bytes),
-                    format_bytes(g.storage.tier3_evictable_bytes),
-                    format_bytes(report.store.cache_budget_bytes),
                 );
+                println!(
+                    "  Tier 1 (explicit pins & journals):          {:>10}",
+                    format_bytes(g.storage.tier1_protected_bytes)
+                );
+                println!(
+                    "  Tier 2 (live workspaces, excl. Tier 1):     {:>10}",
+                    format_bytes(g.storage.tier2_protected_bytes)
+                );
+                println!(
+                    "  Tier 3 (evictable cache, excl. Tier 1-2):   {:>10}  (budget: {})",
+                    format_bytes(g.storage.tier3_evictable_bytes),
+                    format_bytes(report.store.cache_budget_bytes)
+                );
+
                 let unreadable_journals: Vec<_> = g
                     .journals
                     .iter()
                     .filter(|j| j.observation.status == ObservationStatus::Unreadable)
                     .collect();
-                if !unreadable_journals.is_empty() {
-                    println!(
-                        "\nAttention — Unreadable Sync Journals (cleanup is blocked until resolved):"
-                    );
+                let unreadable_ws: Vec<_> = g
+                    .workspaces
+                    .iter()
+                    .filter(|w| w.retention == "retained_conservatively")
+                    .collect();
+                if !unreadable_journals.is_empty() || !unreadable_ws.is_empty() {
+                    println!("\nAttention:");
                     for j in unreadable_journals {
                         println!(
-                            "  {} ({})",
+                            "  [unreadable journal]  {} ({}) — cleanup is blocked until resolved",
                             j.path,
                             j.observation.reason.as_deref().unwrap_or("unreadable")
                         );
                     }
+                    for w in unreadable_ws {
+                        println!(
+                            "  [unreadable lockfile] {} ({}) — retained safely in Tier 2",
+                            w.lockfile_path,
+                            w.observation.reason.as_deref().unwrap_or("unreadable")
+                        );
+                    }
                 }
+
                 println!("\nTier 1 — Explicit Pins (never auto-evicted):");
                 if g.pins.is_empty() {
                     println!("  (none)");
                 } else {
                     for p in &g.pins {
                         let label = p.name.as_deref().unwrap_or("<unnamed>");
+                        let age = if p.pinned_at > 0 {
+                            format!("  pinned: {}", format_age_secs(now.saturating_sub(p.pinned_at)))
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  {label:<24} {} [{}]  files: {:>10}  only here: {:>10}",
+                            "  {label:<20} {} [{}]  distinct: {:>10}  only here: {:>10}{age}  last recorded checkout: {}",
                             p.snapshot_id,
                             p.state,
-                            format_bytes(p.logical_bytes),
-                            format_bytes(p.unique_reclaimable_bytes),
+                            format_bytes(p.partition.distinct_chunk_bytes),
+                            format_bytes(p.partition.exclusive_bytes),
+                            p.usage.format_relative(now),
                         );
+                        if let Some(ref reason) = p.reason {
+                            println!("    reason: \"{reason}\"");
+                        }
                     }
                 }
+
                 println!("\nTier 2 — Project Workspaces (loom.lock roots):");
                 if g.workspaces.is_empty() {
                     println!("  (none)");
@@ -912,12 +1127,20 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                             "stale" => "stale     ",
                             other => other,
                         };
+                        let stale_note = if w.retention != "stale" && w.stale_artifact_count > 0 {
+                            format!(", {} stale", w.stale_artifact_count)
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  [{status}] {} ({} artifact(s))  files: {:>10}  only here: {:>10}",
+                            "  [{status}] {} ({} locked{stale_note})  distinct: {:>10}  shared prot: {:>10}  cache-only: {:>10}  only here: {:>10}  last recorded checkout: {}",
                             w.lockfile_path,
                             w.artifact_count,
-                            format_bytes(w.logical_bytes),
-                            format_bytes(w.unique_reclaimable_bytes),
+                            format_bytes(w.partition.distinct_chunk_bytes),
+                            format_bytes(w.partition.shared_with_protected_bytes),
+                            format_bytes(w.partition.shared_with_cache_only_bytes),
+                            format_bytes(w.partition.exclusive_bytes),
+                            w.usage.format_relative(now),
                         );
                         if let Some(reason) = &w.observation.reason {
                             println!(
@@ -926,6 +1149,7 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                         }
                     }
                 }
+
                 println!("\nTier 3 — Budget-Evictable Cache:");
                 if g.cache.is_empty() {
                     println!("  (none)");
@@ -933,15 +1157,69 @@ fn print_status_human(report: &loom::inspect::StatusReport) {
                     for c in &g.cache {
                         let band = if c.band == "band_a" { "Band A" } else { "Band B" };
                         println!(
-                            "  [{band}] {} ({})  files: {:>10}  only here: {:>10}",
+                            "  [{band}] {} ({})  distinct: {:>10}  only here: {:>10}  last recorded checkout: {}",
                             c.snapshot_id,
                             c.origin,
-                            format_bytes(c.logical_bytes),
-                            format_bytes(c.unique_reclaimable_bytes),
+                            format_bytes(c.partition.distinct_chunk_bytes),
+                            format_bytes(c.partition.exclusive_bytes),
+                            c.usage.format_relative(now),
                         );
                     }
                 }
+
+                if !g.incidence_matrix.rows.is_empty() {
+                    print_incidence_matrix(&g.incidence_matrix, no_truncate);
+                }
+
+                println!("\nNote: Chunk bytes measure stored payloads, not OS blocks; CoW checkouts may still hold extents after `loom gc`.");
+                println!("Tip: Preview removing roots without modifying anything:");
+                println!("  `loom unpin <pin> --dry-run`");
+                println!("  `loom gc --dry-run --what-if-drop <root>...`");
+                println!("  `loom gc --interactive`");
             }
         }
     }
+}
+
+fn print_incidence_matrix(matrix: &loom::accounting::IncidenceMatrix, no_truncate: bool) {
+    println!("\nShared Chunk Sets (disjoint — every chunk appears in exactly one row):");
+    let labels: Vec<String> = matrix
+        .columns
+        .iter()
+        .map(|c| {
+            if !no_truncate && c.label.chars().count() > 16 {
+                let prefix: String = c.label.chars().take(15).collect();
+                format!("{prefix}…")
+            } else {
+                c.label.clone()
+            }
+        })
+        .collect();
+    let widths: Vec<usize> = labels.iter().map(|l| l.chars().count().max(6)).collect();
+
+    let mut header = String::from("  ");
+    for (lbl, &w) in labels.iter().zip(&widths) {
+        header.push_str(&format!("{lbl:<width$}  ", width = w));
+    }
+    header.push_str("  CHUNK PAYLOAD");
+    println!("{header}");
+
+    let sep_len = header.chars().count().saturating_sub(2);
+    for row in &matrix.rows {
+        let mut line = String::from("  ");
+        for (&present, &w) in row.holders.iter().zip(&widths) {
+            let dot = if present { "●" } else { "·" };
+            line.push_str(&format!("{dot:<width$}  ", width = w));
+        }
+        line.push_str(&format!("{:>15}", format_bytes(row.chunk_bytes)));
+        println!("{line}");
+    }
+    println!("  {}", "-".repeat(sep_len));
+    let total_label = "Total catalog-indexed stored chunks";
+    let pad = sep_len.saturating_sub(total_label.len() + 15);
+    println!(
+        "  {total_label}{}{:>15}",
+        " ".repeat(pad),
+        format_bytes(matrix.total_chunk_bytes)
+    );
 }

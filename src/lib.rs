@@ -1,3 +1,4 @@
+pub mod accounting;
 pub mod acquire;
 pub mod blob;
 pub mod catalog;
@@ -12,4 +13,5 @@ pub mod ops;
 pub mod recipe;
 pub mod retention;
 pub mod sync;
+pub mod tui;
 pub mod wire;
