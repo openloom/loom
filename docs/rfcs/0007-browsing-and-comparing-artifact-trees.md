@@ -1,5 +1,5 @@
 ---
-stage: proposal
+stage: accepted
 axioms:
   - logical-identity-over-physical-layout
   - inspection-preserves-state
@@ -148,11 +148,14 @@ per-directory Merkle DAG already indexed in `catalog.sqlite`:
     `TreeDigest`s are folded in $O(1)$ without even decoding unchanged
     subtrees, and changed files report both logical byte deltas and exact
     FastCDC chunk reuse straight from `ChunkMap` rows in `catalog.sqlite`.
-  - When either side is a **live local directory** (`path:<dir>`), Loom walks
-    and streams BLAKE3 digests read-only without touching `~/.loom/store` or
-    `<dir>`, surfaces Windows POSIX-mode observability honestly via
-    `ObservationStatus`, and only runs in-memory FastCDC chunking when
-    `--chunks` is explicitly requested.
+  - When either side is a **live local directory** (`path:<dir>` or an
+    unambiguous syntactic path such as `./.tools/llvm`, `../other`, `/abs/dir`,
+    or `C:\work\llvm`), Loom walks and streams BLAKE3 digests read-only without
+    touching `~/.loom/store` or `<dir>`, reports non-canonical live entries
+    (escaping symlinks, special files, non-UTF-8 names) as structured
+    `non_canonical` diff items rather than aborting on the first hit, surfaces
+    Windows POSIX-mode observability honestly via `ObservationStatus`, and only
+    runs in-memory FastCDC chunking when `--chunks` is explicitly requested.
 - **Checking configuration (`loom config check` and `loom config schema`)**
   validates `loom.toml` (and any sibling `loom.lock`) purely offline without
   requiring a store, and emits the canonical JSON Schema for editors and
@@ -292,7 +295,11 @@ $ loom diff lock:llvm path:.tools/llvm --stat --json
     "left": {
       "kind": "stored",
       "input": "lock:llvm",
-      "tree_digest": "blake3:4b10f8c3a901e4d27c6b8f0123456789abcdef0123456789abcdef0123459a72",
+      "tree_digest": {
+        "status": "observed",
+        "value": "blake3:4b10f8c3a901e4d27c6b8f0123456789abcdef0123456789abcdef0123459a72",
+        "source": "catalog_index"
+      },
       "snapshot_id": "snap_01JFK7Q8R2A9M4T6V8W0X2Y4Z6",
       "executable_bits": { "status": "observed", "value": true, "source": "catalog_index" }
     },
@@ -300,7 +307,11 @@ $ loom diff lock:llvm path:.tools/llvm --stat --json
       "kind": "live_directory",
       "input": "path:.tools/llvm",
       "path": "/work/compiler-next-wt/.tools/llvm",
-      "tree_digest": "blake3:4b10f8c3a901e4d27c6b8f0123456789abcdef0123456789abcdef0123459a72",
+      "tree_digest": {
+        "status": "observed",
+        "value": "blake3:4b10f8c3a901e4d27c6b8f0123456789abcdef0123456789abcdef0123459a72",
+        "source": "disk_walk"
+      },
       "snapshot_id": null,
       "executable_bits": { "status": "observed", "value": true, "source": "disk_walk" },
       "host_metadata": {
@@ -319,6 +330,7 @@ $ loom diff lock:llvm path:.tools/llvm --stat --json
       "modified_symlink": 0,
       "type_changed": 0,
       "executable_unobservable": 0,
+      "non_canonical": 0,
       "added_logical_bytes": 0,
       "removed_logical_bytes": 0,
       "modified_left_logical_bytes": 0,
@@ -528,21 +540,34 @@ loom diff [--chunks] [--stat] [--manifest <PATH>] [--json] <LEFT> <RIGHT>
 
 #### Operand grammar (`DiffTarget`)
 
-Each positional operand `<LEFT>` and `<RIGHT>` is parsed as a `DiffTarget`
-before calling `parse_ref`:
+Each positional operand `<LEFT>` and `<RIGHT>` is parsed purely syntactically as
+a `DiffTarget` before calling `parse_ref` — **never** by probing `Path::exists()`:
 
-1. If the operand starts with `path:`, strip the `path:` prefix and treat the
-   entire remainder verbatim as a local filesystem path (`DiffTarget::LivePath(PathBuf)`).
-   - No `:` subpath splitting is performed on the remainder, so Windows drive
-     paths (`path:C:\work\.tools\llvm`), relative paths (`path:.tools/llvm`),
-     absolute paths (`path:/tmp/out`), and POSIX paths containing `:` parse
-     unambiguously.
+1. **Explicit `path:` prefix:** If the operand starts with `path:`, strip the
+   `path:` prefix and treat the entire remainder verbatim as a local filesystem
+   path (`DiffTarget::LivePath(PathBuf)`).
+   - No `:` subpath splitting is performed on the remainder, so bare
+     single-segment directory names (`path:build`), Windows drive paths
+     (`path:C:\work\.tools\llvm`), relative paths (`path:.tools/llvm`),
+     absolute paths (`path:/tmp/out`), and POSIX paths containing `:`
+     (`path:dir:v1`) parse unambiguously. Scripts and automation (`wt-prep`)
+     should prefer `path:<dir>`.
    - Empty path (`path:`) fails with `LoomError::InvalidRef` (exit `1`).
    - RFC 0001's `validate_identifier` is **not** changed; if a user has an
      existing Tier 1 pin literally named `path`, `pin:path` or `pin:path:sub`
      continues to resolve cleanly.
-2. Otherwise, parse the operand via RFC 0001 `parse_ref` as
-   `DiffTarget::Stored(ParsedRef)`.
+2. **Unambiguous syntactic local paths:** Because RFC 0001's
+   `validate_identifier` forbids `/`, `\`, and leading `.`, any operand matching
+   one of the following syntactic forms can never collide with a valid Loom
+   reference and resolves directly to `DiffTarget::LivePath(PathBuf)` (enabling
+   native bash/zsh/PowerShell tab-completion for interactive CLI use):
+   - Exact `.` or `..`, or starting with `./`, `../`, `/`, `.\`, `..\`, or `\`.
+   - Windows drive-letter path: ASCII letter followed by `:\` or `:/` (for
+     example `C:\work\.tools\llvm` or `D:/out`).
+   - Any operand containing `/` or `\` *before* any `:` (for example
+     `.tools/llvm`, `build/out`, or `dir/file:v1`).
+3. **Stored reference:** Otherwise, parse the operand via RFC 0001 `parse_ref`
+   as `DiffTarget::Stored(ParsedRef)`.
 
 This supports all four combinations symmetrically: stored vs. stored, stored
 vs. live, live vs. stored, and live vs. live (which does not require opening
@@ -620,14 +645,30 @@ explicit guarantees:
 1. **Zero side effects (`ax:inspection-preserves-state`):** Never creates or
    writes `~/.loom/store`, never modifies `<dir>`, never follows symlinks
    (`fs::symlink_metadata`, `O_NOFOLLOW`), and never uses `unsafe mmap`.
-2. **Canonical identity and containment:**
+2. **Canonical identity, containment, and non-canonical reporting:**
    - Root must exist and be a real directory (not a file or symlink); missing
      path -> `LoomError::NotFound` (exit `1`); non-directory ->
      `LoomError::Projection` (exit `2`).
-   - Enforces `MAX_TREE_DEPTH = 512`, Tier A UTF-8 names, relative POSIX
-     symlink targets, rejection of special files (FIFOs, sockets, device
-     nodes), and in-tree symlink containment (`validate_tree_symlinks` from
-     `src/wire.rs`).
+   - Walks canonical directories, regular files, and symlinks up to
+     `MAX_TREE_DEPTH = 512`.
+   - Non-canonical entries encountered inside `<dir>` — special files (FIFOs,
+     sockets, device nodes), non-UTF-8 or invalid RFC 0001 entry names,
+     symlinks with absolute/escaping/cyclic targets (checked via
+     `validate_tree_symlinks` from `src/wire.rs`), or subtrees exceeding
+     `MAX_TREE_DEPTH` — are **reported as structured `non_canonical` diff
+     items** (`kind: "non_canonical"`, `non_canonical_reason`, `detail`,
+     counted in `summary.non_canonical`) rather than aborting on the first
+     violation. Scanning continues over the remaining canonical entries so
+     humans and `wt-prep` see the full set of dirty and non-canonical paths in
+     one pass.
+   - When a live directory contains zero `non_canonical` entries, its
+     `tree_digest` is `Observation::observed("blake3:...", DiskWalk)`. When one
+     or more `non_canonical` entries are present, that live endpoint has no
+     canonical RFC 0001 `TreeDigest`: its `tree_digest` is
+     `Observation::not_tested("live directory contains non-canonical entries")`
+     and both `data.identical` and `data.content_identical` are `false`.
+     (`loom ingest` and `loom sync` continue to fail closed on non-canonical
+     entries.)
    - Streams every regular file through BLAKE3 in parallel using `rayon`
      (never skipping files based on `mtime` or `size`, which are outside
      logical identity).
@@ -636,11 +677,10 @@ explicit guarantees:
      (`dev`, `ino`, `size`, `mtime`, `ctime` from `src/fs_meta.rs`) on the open
      handle before and after streaming its bytes (reusing `src/sync.rs`'s
      Stage 1/2 check with zero extra traversal).
-   - If a file changes mid-read or disappears mid-walk, fail closed with a
-     quiescence error (`LoomError::QuiescenceViolation` generalized beyond
-     `sync`, or a dedicated `loom::diff::quiescence_violation`, exit `1`) so
-     callers like `wt-prep` can never receive a bogus `identical: true` from a
-     racing directory.
+   - If a file changes mid-read or disappears mid-walk, fail closed with exit
+     `1` (`LoomError::DiffQuiescenceViolation`, `loom::diff::quiescence_violation`,
+     transient retryable race) so callers like `wt-prep` can never receive a
+     bogus `identical: true` from a racing directory.
 4. **Honest host-metadata and Windows executable-bit reporting (`ax:shared-legible-truth`):**
    - Non-canonical host metadata (ACLs, xattrs, Windows ADS, restrictive Unix
      modes, timestamps) is **not** rejected during `loom diff` (unlike `loom
@@ -802,11 +842,12 @@ All new commands share RFC 0005's `JsonEnvelope<T>` (`schema_version = 1`),
   this hashes multi-gigabyte trees in a fraction of a second on NVMe SSDs, but
   on spinning disks or network mounts it will be noticeably slower than a
   stat-only check.
-- **Shell tab-completion friction with `path:`:** Typing `loom diff lock:llvm
-  path:.tools/llvm` prevents stock bash/zsh/PowerShell from tab-completing
-  `.tools/llvm` because of the `path:` prefix. We trade interactive keystrokes
-  for unambiguous, symmetric parsing (especially on Windows `C:\...` paths) and
-  flag this tradeoff explicitly in `Unresolved Questions`.
+- **Bare single-segment local directories still need `./` or `path:`:**
+  Interactive users get stock bash/zsh/PowerShell tab-completion for
+  `./build`, `../other`, `/abs/dir`, `.tools/llvm`, and `C:\work\llvm`, while a
+  bare single-segment name like `build` remains a stored reference unless
+  written `./build` or `path:build`. That keeps parsing 100% syntactic with
+  zero `Path::exists()` guessing.
 - **Cross-platform executable-bit asymmetry on live diffs:** Distinguishing
   `identical` from `content_identical` adds one extra boolean and change kind
   (`executable_unobservable`) to `DiffReport`, which consumers must understand.
@@ -831,27 +872,25 @@ re-checkout gigabytes on every run. Including `path:<dir>` here reuses the same
 `DiffReport` schema and `Observation<T>` honesty model once instead of building
 two parallel comparison engines.
 
-### 2. Live-directory operand grammar: `path:<dir>` vs. alternatives
+### 2. Live-directory operand grammar: `path:<dir>` + syntactic paths vs. alternatives
 
 - **Alternative A — Dedicated flag (`loom diff <ref> --working-tree <dir>`):**
-  Preserves shell tab-completion on `<dir>` and avoids any `path:` prefix
-  collision. Rejected as primary design because it is asymmetric (harder to
-  flip `left`/`right` direction or compare two local directories) and splits
-  the CLI signature between two positional arguments (`loom diff A B`) and one
-  positional + one flag (`loom diff A --working-tree B`). Worth revisiting
-  before Stage 2 if interactive shell ergonomics outweigh symmetry (tracked in
-  `Unresolved Questions`).
-- **Alternative B — Implicit filesystem-path heuristics (`./`, `../`, `/`, or
-  `Path::exists()`):** Checking `Path::exists()` is a classic footgun: a typoed
-  ref silently changes meaning if a matching directory happens to exist in CWD,
-  and a missing directory gets misreported as "artifact not found". Purely
-  syntactic detection (treating strings starting with `./`, `../`, `/`, or
-  containing `/` or `\`) avoids `Path::exists()` because `validate_identifier`
-  already forbids `/` and leading `.`, **except** for bare single-segment
-  directory names like `build` or `llvm`. Keeping `path:` explicit avoids a
-  two-rule grammar, though allowing syntactic path forms as sugar is an open
-  question for Stage 1 -> 2 steering.
-- **Alternative C — Standalone `loom tree-hash <dir>` only:** A bare hash
+  Preserves shell tab-completion even for bare single-segment names, but is
+  asymmetric (harder to flip `left`/`right` direction or compare two local
+  directories) and splits the CLI signature between two positional arguments
+  and one positional + one flag.
+- **Alternative B — Strict `path:<dir>` only (no syntactic sugar):**
+  Gives one rule everywhere, at the cost of breaking shell tab-completion on
+  every interactive `./...` or `/...` invocation. Because RFC 0001
+  `validate_identifier` already forbids `/`, `\`, and leading `.`, accepting
+  unambiguous syntactic path forms alongside canonical `path:<dir>` recovers
+  tab-completion with zero `Path::exists()` heuristics and zero collision with
+  valid Loom references.
+- **Alternative C — `Path::exists()` fallback:** Rejected as a classic footgun:
+  a typoed ref silently changes meaning if a matching directory happens to
+  exist in CWD, and a missing directory gets misreported as "artifact not
+  found".
+- **Alternative D — Standalone `loom tree-hash <dir>` only:** A bare hash
   command would let `wt-prep` detect *whether* `.tools/llvm` matches
   `locked_tree_digest` on Unix, but fails on Windows (where `executable = false`
   makes the raw hash mismatch every Unix-executable artifact) and gives zero
@@ -906,48 +945,36 @@ no offline validation or editor schema.
 
 ## Unresolved Questions
 
-### Must settle before Stage 2 (Design Steering)
+### Settled Design Decisions (Stage 1 -> 2)
 
-1. **Live-directory operand syntax (`path:<dir>` vs. `--working-tree <dir>` vs.
-   syntactic path sugar):** Should `loom diff` keep `path:<dir>` strictly
-   explicit, also accept unambiguous path-separator forms (`./...`, `../...`,
-   `/...`, `C:\...`) as syntactic sugar (since RFC 0001 identifiers forbid `/`
-   and leading `.`), or use a dedicated `--working-tree <dir>` flag for shell
-   tab-completion? And should `loom inspect path:<dir>` (or `loom tree-hash
-   <dir>`) also be exposed alongside `loom diff`?
-2. **Optional `--exit-code` flag on `loom diff`:** Is `exit 0` + `--json`
-   `data.identical` sufficient for `wt-prep` and CI scripts, or do shell users
-   want an opt-in `--exit-code` flag — and if so, what exit code avoids
-   colliding with RFC 0005's `1` (general/I/O error) and `2` (policy refusal)?
-3. **Non-canonical entries in a live directory during `loom diff`:** If a live
-   working directory contains an escaping symlink, a Unix socket, or a
-   non-UTF-8 filename, should `loom diff` fail closed (returning exit `2` /
-   `LoomError::Wire` or `SymlinkInvalid`) or report them as structured
-   `non_canonical` diff items so `wt-prep` still sees a full diff report?
-4. **Opt-in `--patch` for text files on `loom diff`:** Should Stage 2 include
-   an opt-in `--patch` (streaming local `chunks/` blobs for small UTF-8 files
-   under a size cap, marking missing/binary files explicitly via
-   `ObservationStatus`), or keep RFC 0007 strictly catalog-only (`chunks/`
-   untouched) and defer text patches to a follow-up?
-5. **Cross-surface subpath addressing for editors and browser explorers:** Is
-   `<ref>[:<subpath>]` (already frozen in RFC 0001) sufficient as the single
-   canonical address across CLI, `--json`, and the upcoming browser explorer,
-   or do editor extensions (e.g. VS Code `FileSystemProvider`) need a
-   standardized `loom://` URI mapping?
-6. **Step-by-step recipe transform preview (`untar -> strip_prefix -> subpath`):**
-   Should a preview helper live purely as a Rust library API for editor
-   wrappers (out of CLI scope here), or warrant a future `loom config preview`
-   command?
+1. **Live-directory operand syntax:** Canonical `path:<dir>` (verbatim
+   remainder, recommended for scripts and bare single-segment names) plus
+   unambiguous syntactic local paths (`./`, `../`, `/`, `\`, `C:\...`, or `/` /
+   `\` before `:`) with zero `Path::exists()` guessing.
+2. **Non-canonical live entries during `loom diff`:** Reported as structured
+   `non_canonical` diff items so full diffs complete in one pass, setting
+   `identical = false`, `content_identical = false`, and live
+   `tree_digest = Observation::not_tested(...)` (`ingest`/`sync` remain
+   fail-closed).
+3. **Zero-blob scope:** Strictly catalog-only (`chunks/` untouched) across all
+   four commands in RFC 0007; opt-in UTF-8 `--patch` and `loom cat` remain
+   deferred to a follow-up RFC.
+4. **Exit-code contract for `loom diff`:** Always exit `0` on a completed
+   comparison (no `--exit-code` flag in RFC 0007), preserving RFC 0005's
+   `0`/`1`/`2`/`3` error taxonomy cleanly.
+5. **Working defaults carried into Stage 2:** Keep `<ref>[:<subpath>]` as the
+   sole canonical address (deferring `loom://` URIs until an editor
+   `FileSystemProvider` needs one); keep `loom inspect` focused on stored/locked
+   references; omit `loom config preview`; hand-build the Draft 2020-12 JSON
+   Schema in `src/recipe.rs` with fixture conformance tests (no `schemars`
+   dependency); map live-diff `DiffQuiescenceViolation` to exit `1`.
 
 ### Details to settle during Stage 2 (Implementation)
 
-- Exact JSON Schema Draft 2020-12 encoding for transform phase ordering (and
-  whether to hand-build the static `serde_json::Value` schema in `src/recipe.rs`
-  to avoid adding a `schemars` dependency, or adopt `schemars`).
+- Exact Draft 2020-12 JSON Schema encoding for transform phase ordering in
+  `src/recipe.rs` and its positive/negative conformance fixtures.
 - Human-readable column alignment, truncation widths, and ANSI styling for
   `loom ls -l` and `loom diff --chunks` on narrow terminals.
-- Exact `LoomError` exit code for `QuiescenceViolation` during read-only live
-  diff (`1` transient I/O/retryable vs. `2` precondition refusal).
 
 ### Questions for Stage 3 observation
 

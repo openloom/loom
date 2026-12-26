@@ -4,9 +4,9 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 1 | 0 | 6 | 0 | 0 |
+| 4 | 0 | 1 | 6 | 0 | 0 |
 
-## Proposals (Stage 1)
+## Accepted (Stage 2)
 
 - [0007: Browsing and Comparing Artifact Trees](0007-browsing-and-comparing-artifact-trees.md)
 
