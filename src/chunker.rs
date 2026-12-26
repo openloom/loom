@@ -219,6 +219,126 @@ pub fn chunk_and_store_file_with_profile<R: Read>(
     })
 }
 
+/// Pure in-memory FastCDC chunking with zero writes to `BlobStore` (used by read-only
+/// `loom diff --chunks` on modified live local files, RFC 0007 §4).
+pub fn chunk_file_readonly<R: Read>(
+    mut reader: R,
+    expected_size: u64,
+    profile: ChunkProfileParams,
+) -> Result<Option<ChunkMap>> {
+    if expected_size == 0 {
+        let mut probe = [0u8; 1];
+        if reader.read(&mut probe)? != 0 {
+            return Err(LoomError::Wire(
+                "file grew during read (expected 0 bytes)".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    let (profile_id, single_chunk_threshold, cdc_bounds) = match profile {
+        ChunkProfileParams::FastCdcV2020 {
+            profile_id,
+            min_size,
+            avg_size,
+            max_size,
+            seed,
+        } => (
+            profile_id,
+            u64::from(min_size),
+            Some((min_size, avg_size, max_size, seed)),
+        ),
+        ChunkProfileParams::WholeFileControl { profile_id } => {
+            (profile_id, u64::from(u32::MAX), None)
+        }
+    };
+
+    if expected_size <= single_chunk_threshold {
+        let cap = usize::try_from(expected_size)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| {
+                LoomError::Wire(format!(
+                    "single-chunk size {expected_size} exceeds addressable memory"
+                ))
+            })?;
+        let mut buf = Vec::with_capacity(cap);
+        let mut limited = reader.take(expected_size.saturating_add(1));
+        limited.read_to_end(&mut buf)?;
+        if buf.len() as u64 != expected_size {
+            return Err(LoomError::Wire(format!(
+                "file size changed during read: expected {expected_size} bytes, read {}",
+                buf.len()
+            )));
+        }
+        let chunk_digest = ChunkDigest::of_bytes(&buf);
+        let file_digest = chunk_digest.as_file_digest();
+        let len = buf.len() as u32;
+        let chunk_map = ChunkMap {
+            file_digest,
+            size: expected_size,
+            profile_id,
+            chunks: vec![ChunkEntry {
+                length: len,
+                chunk_digest,
+            }],
+        };
+        chunk_map.validate()?;
+        return Ok(Some(chunk_map));
+    }
+
+    let (min_size, avg_size, max_size, seed) = cdc_bounds.ok_or_else(|| {
+        LoomError::Wire("whole-file control exceeded u32::MAX single-chunk size".to_owned())
+    })?;
+
+    let chunker = StreamCDC::with_level_and_seed(
+        reader,
+        min_size as usize,
+        avg_size as usize,
+        max_size as usize,
+        Normalization::Level1,
+        seed,
+    );
+
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut chunks = Vec::new();
+    let mut total_read: u64 = 0;
+
+    for chunk_res in chunker {
+        let chunk = chunk_res.map_err(|e| LoomError::Wire(format!("fastcdc error: {e}")))?;
+        let len = u32::try_from(chunk.data.len())
+            .map_err(|_| LoomError::Wire("chunk length exceeds u32::MAX".to_owned()))?;
+        if len == 0 {
+            continue;
+        }
+        whole_hasher.update(&chunk.data);
+        let chunk_digest = ChunkDigest::of_bytes(&chunk.data);
+        total_read = total_read
+            .checked_add(u64::from(len))
+            .ok_or_else(|| LoomError::Wire("file length overflow".to_owned()))?;
+        chunks.push(ChunkEntry {
+            length: len,
+            chunk_digest,
+        });
+    }
+
+    if total_read != expected_size {
+        return Err(LoomError::Wire(format!(
+            "file size changed during read: expected {expected_size} bytes, read {total_read}"
+        )));
+    }
+
+    let file_digest = FileDigest(*whole_hasher.finalize().as_bytes());
+    let chunk_map = ChunkMap {
+        file_digest,
+        size: total_read,
+        profile_id,
+        chunks,
+    };
+    chunk_map.validate()?;
+    Ok(Some(chunk_map))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

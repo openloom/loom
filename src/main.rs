@@ -10,6 +10,10 @@ use loom::accounting::{
     AnalysisOptions, DEFAULT_MAX_INCIDENCE_COLUMNS, RetentionAnalysis, format_age_secs,
 };
 use loom::catalog::{StorePaths, rebuild_catalog, unix_now};
+use loom::config_cmd::{
+    ConfigCheckOptions, ConfigCheckReport, ConfigSchemaTarget, inspect_config_check,
+    inspect_config_schema,
+};
 use loom::diag::{WarningCollector, install_default_warning_handler};
 use loom::error::LoomError;
 use loom::inspect::{
@@ -20,11 +24,15 @@ use loom::journal::SwapStrategy;
 use loom::ops::{
     CheckoutOptions, checkout, ingest_directory_with_reason, pin_artifact_with_reason,
 };
-use loom::recipe::{format_bytes, parse_byte_size};
+use loom::recipe::{LockedSource, format_bytes, parse_byte_size};
 use loom::retention::{
     FetchOptions, GcOptions, LockOptions, fetch_manifest, lock_manifest,
 };
 use loom::sync::{SyncOptions, sync_directory};
+use loom::tree_inspect::{
+    ArtifactInspectReport, ChunkReuseStatus, DiffChangeKind, DiffOptions, DiffReport,
+    InspectOptions, LsOptions, LsReport, inspect_artifact, inspect_diff, inspect_ls,
+};
 use loom::tui::run_interactive_cleanup_preview;
 
 const ROOT_HELP_TEMPLATE: &str = "\
@@ -36,6 +44,12 @@ Everyday:
   status        Inspect pins, project workspaces, and store disk usage (alias: cache)
   fetch         Pre-populate the local store from `loom.lock` without checking out
   lock          Resolve `loom.toml`, check declared `platforms`, and write `loom.lock`
+
+Inspect & Compare:
+  inspect       Inspect identity, provenance, portability, and accounting of an artifact
+  ls            List entries in a stored artifact directory or subtree without checkout
+  diff          Compare two stored artifacts or a live local directory (zero blob reads)
+  config        Validate `loom.toml` / `loom.lock` offline or emit JSON Schema
 
 Local Snapshots & Sync:
   ingest        Copy a local directory into the chunk store
@@ -225,11 +239,82 @@ enum Command {
         #[arg(long, value_name = "OP_UUID", conflicts_with = "dry_run")]
         ack_manual: Option<String>,
     },
+    /// Inspect identity, provenance, portability, and accounting of an artifact or subpath
+    Inspect {
+        /// Artifact reference (`<name>`, `pin:<name>`, `lock:<name>`, `snap_<ULID>`, `blake3:<hex>`, optionally `:<subpath>`)
+        reference: String,
+        /// Scope workspace resolution to this `loom.toml`
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// List entries inside a stored artifact directory or subpath without checking out
+    Ls {
+        /// Artifact reference (`<ref>[:<subpath>]`)
+        reference: String,
+        /// Recurse into subdirectories (up to RFC 0001 `MAX_TREE_DEPTH`)
+        #[arg(short = 'R', long)]
+        recursive: bool,
+        /// Bound directory recursion to `<N>` levels (`>= 1`; implies recursive when `> 1`)
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Long format showing entry kind, executable flag (`x`/`-`), size, and digest/target
+        #[arg(short = 'l', long)]
+        long: bool,
+        /// Scope workspace resolution to this `loom.toml`
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Compare two artifact trees (stored refs and/or live local directories via `path:<dir>` or syntactic paths)
+    Diff {
+        /// Left operand (`<ref>[:<subpath>]`, `path:<dir>`, or syntactic path like `./dir`, `/abs/dir`)
+        left: String,
+        /// Right operand (`<ref>[:<subpath>]`, `path:<dir>`, or syntactic path like `./dir`, `/abs/dir`)
+        right: String,
+        /// Include per-file FastCDC chunk-reuse table (runs in-memory FastCDC for modified live files)
+        #[arg(long)]
+        chunks: bool,
+        /// Show compact diff statistics and summary without expanding added/removed subtrees
+        #[arg(long)]
+        stat: bool,
+        /// Scope workspace resolution to this `loom.toml`
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Offline manifest validation and JSON Schema emission
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
     /// Catalog maintenance operations
     Catalog {
         #[command(subcommand)]
         action: CatalogCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate `loom.toml` (and any sibling `loom.lock`) offline without opening the store
+    Check {
+        /// Path to `loom.toml` (defaults to nearest enclosing `loom.toml`)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Fail with exit 2 if `loom.lock` is missing or drifted from `loom.toml`
+        #[arg(long)]
+        frozen: bool,
+    },
+    /// Emit canonical JSON Schema Draft 2020-12 for `loom.toml` or `loom.lock`
+    Schema {
+        /// Schema target (`manifest` for `loom.toml`, `lock` for `loom.lock`)
+        #[arg(long, value_enum, default_value_t = CliSchemaTarget::Manifest)]
+        target: CliSchemaTarget,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliSchemaTarget {
+    Manifest,
+    Lock,
 }
 
 #[derive(Subcommand)]
@@ -255,6 +340,13 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Pin { .. } => "pin",
         Command::Unpin { .. } => "unpin",
         Command::Status { .. } => "status",
+        Command::Inspect { .. } => "inspect",
+        Command::Ls { .. } => "ls",
+        Command::Diff { .. } => "diff",
+        Command::Config { action } => match action {
+            ConfigCommand::Check { .. } => "config check",
+            ConfigCommand::Schema { .. } => "config schema",
+        },
         Command::Verify => "verify",
         Command::Gc { .. } => "gc",
         Command::Recover { .. } => "recover",
@@ -282,6 +374,10 @@ fn main() -> ExitCode {
         && !matches!(
             cli.command,
             Command::Status { .. }
+                | Command::Inspect { .. }
+                | Command::Ls { .. }
+                | Command::Diff { .. }
+                | Command::Config { .. }
                 | Command::Verify
                 | Command::Gc { .. }
                 | Command::Recover { .. }
@@ -880,6 +976,153 @@ fn run_command(
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Inspect {
+            reference,
+            manifest,
+        } => {
+            let collector = WarningCollector::new();
+            let outcome = inspect_artifact(
+                paths,
+                &reference,
+                &InspectOptions {
+                    manifest_path: manifest,
+                    start_dir: None,
+                },
+                &collector,
+            )
+            .map_err(|e| (collector.drain_sorted(), e))?;
+            if json_mode {
+                emit_json(&JsonEnvelope::ok("inspect", outcome));
+            } else {
+                for w in &outcome.warnings {
+                    eprintln!("{w}");
+                }
+                print_inspect_human(&outcome.data);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ls {
+            reference,
+            recursive,
+            max_depth,
+            long,
+            manifest,
+        } => {
+            let collector = WarningCollector::new();
+            let outcome = inspect_ls(
+                paths,
+                &reference,
+                &LsOptions {
+                    recursive,
+                    max_depth,
+                    manifest_path: manifest,
+                    start_dir: None,
+                },
+                &collector,
+            )
+            .map_err(|e| (collector.drain_sorted(), e))?;
+            if json_mode {
+                emit_json(&JsonEnvelope::ok("ls", outcome));
+            } else {
+                for w in &outcome.warnings {
+                    eprintln!("{w}");
+                }
+                print_ls_human(&outcome.data, long);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Diff {
+            left,
+            right,
+            chunks,
+            stat,
+            manifest,
+        } => {
+            let collector = WarningCollector::new();
+            let outcome = inspect_diff(
+                paths,
+                &left,
+                &right,
+                &DiffOptions {
+                    chunks,
+                    stat,
+                    manifest_path: manifest,
+                    start_dir: None,
+                },
+                &collector,
+            )
+            .map_err(|e| (collector.drain_sorted(), e))?;
+            if json_mode {
+                emit_json(&JsonEnvelope::ok("diff", outcome));
+            } else {
+                for w in &outcome.warnings {
+                    eprintln!("{w}");
+                }
+                print_diff_human(&outcome.data, chunks, stat);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Config { action } => match action {
+            ConfigCommand::Check { manifest, frozen } => {
+                let collector = WarningCollector::new();
+                let (outcome, terminal_err) = inspect_config_check(
+                    &ConfigCheckOptions {
+                        manifest_path: manifest,
+                        start_dir: None,
+                        frozen,
+                    },
+                    &collector,
+                )
+                .map_err(|e| (collector.drain_sorted(), e))?;
+                if json_mode {
+                    if let Some(err) = terminal_err {
+                        let code = err.exit_code();
+                        emit_json(&JsonEnvelope::err(
+                            "config check",
+                            Some(outcome.data),
+                            outcome.warnings,
+                            &err,
+                        ));
+                        return Ok(ExitCode::from(code));
+                    }
+                    emit_json(&JsonEnvelope::ok("config check", outcome));
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    for w in &outcome.warnings {
+                        eprintln!("{w}");
+                    }
+                    print_config_check_human(&outcome.data);
+                    if let Some(err) = terminal_err {
+                        let code = err.exit_code();
+                        let report = miette::Report::new(err);
+                        eprintln!("{report:?}");
+                        return Ok(ExitCode::from(code));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+            ConfigCommand::Schema { target } => {
+                let t = match target {
+                    CliSchemaTarget::Manifest => ConfigSchemaTarget::Manifest,
+                    CliSchemaTarget::Lock => ConfigSchemaTarget::Lock,
+                };
+                let outcome = inspect_config_schema(t);
+                if json_mode {
+                    emit_json(&JsonEnvelope::ok("config schema", outcome));
+                } else {
+                    match serde_json::to_string_pretty(&outcome.data.json_schema) {
+                        Ok(pretty) => println!("{pretty}"),
+                        Err(e) => {
+                            return Err((
+                                Vec::new(),
+                                LoomError::Wire(format!("failed to serialize JSON Schema: {e}")),
+                            ));
+                        }
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Catalog { action } => match action {
             CatalogCommand::Rebuild => {
                 let lock = paths.acquire_exclusive().map_err(map_err)?;
@@ -1223,3 +1466,471 @@ fn print_incidence_matrix(matrix: &loom::accounting::IncidenceMatrix, no_truncat
         format_bytes(matrix.total_chunk_bytes)
     );
 }
+
+fn short_digest(d: &str) -> String {
+    if d.len() > 22 {
+        format!("{}...{}", &d[..15], &d[d.len() - 4..])
+    } else {
+        d.to_owned()
+    }
+}
+
+fn format_signed_bytes(delta: i128) -> String {
+    if delta == 0 {
+        "0 B".to_owned()
+    } else if delta > 0 {
+        format!("+{}", format_bytes(delta as u64))
+    } else {
+        format!("-{}", format_bytes(delta.unsigned_abs() as u64))
+    }
+}
+
+fn print_inspect_human(r: &ArtifactInspectReport) {
+    let now = unix_now();
+    let ws_suffix = r
+        .workspace
+        .as_ref()
+        .map(|w| format!(" (workspace: {})", w.root_dir))
+        .unwrap_or_default();
+    println!("Reference:          {}{ws_suffix}", r.identity.input);
+    if let Some(ref sp) = r.subpath {
+        println!("Subpath:            {sp} ({})", r.target_kind);
+    }
+    println!("Tree digest:        {}", r.identity.tree_digest);
+    if let Some(ref sub_td) = r.subtree_digest {
+        println!("Subtree digest:     {sub_td}");
+    }
+
+    if r.cached.value == Some(true) {
+        let snap_info = match (&r.identity.snapshot_id, &r.identity.origin) {
+            (Some(sid), Some(orig)) => format!(" (snapshot {sid}, origin: {orig})"),
+            (Some(sid), None) => format!(" (snapshot {sid})"),
+            _ => " (catalog tree object)".to_owned(),
+        };
+        println!("Cached locally:     yes{snap_info}");
+    } else {
+        let hint = r
+            .workspace
+            .as_ref()
+            .map(|w| format!(" (run `loom fetch --artifact {}` to populate)", w.artifact_name))
+            .unwrap_or_default();
+        println!("Cached locally:     no{hint}");
+    }
+
+    if let Some(ref ws) = r.workspace {
+        println!("Workspace drift:    {}", ws.drift_state.human_label());
+    }
+
+    if !r.pins.is_empty() {
+        let formatted: Vec<String> = r
+            .pins
+            .iter()
+            .map(|p| {
+                let name = p.name.as_deref().unwrap_or("<unnamed>");
+                let age = format_age_secs(now.saturating_sub(p.pinned_at));
+                match &p.reason {
+                    Some(reason) => format!("{name} (\"{reason}\", pinned {age} ago)"),
+                    None => format!("{name} (pinned {age} ago)"),
+                }
+            })
+            .collect();
+        println!("Tier 1 pins:        {}", formatted.join(", "));
+    }
+    if r.cached.value == Some(true) {
+        println!(
+            "Last checkout:      {} (advisory)",
+            r.usage.format_relative(now)
+        );
+    }
+
+    if let Some(ref ws) = r.workspace {
+        println!("\nRecipe & Source (from loom.lock):");
+        println!("  Recipe digest:    {}", ws.recipe_digest);
+        match &ws.source {
+            LockedSource::Https { url, size, .. } => {
+                println!("  Source:           {url} ({})", format_bytes(*size));
+            }
+            LockedSource::Path { path, size, .. } => {
+                println!("  Source:           path:{path} ({})", format_bytes(*size));
+            }
+        }
+        let steps: Vec<String> = ws
+            .pipeline
+            .steps
+            .iter()
+            .map(|s| match s.op.as_str() {
+                "raw" => format!(
+                    "raw(\"{}\"{})",
+                    s.filename.as_deref().unwrap_or(""),
+                    if s.executable == Some(true) { ", exec" } else { "" }
+                ),
+                "strip_prefix" => format!("strip_prefix(\"{}\")", s.prefix.as_deref().unwrap_or("")),
+                "subpath" => format!("subpath(\"{}\")", s.path.as_deref().unwrap_or("")),
+                other => other.to_owned(),
+            })
+            .collect();
+        println!("  Pipeline:         {}", steps.join(" -> "));
+        let plats: Vec<&str> = ws.platforms.iter().map(|p| p.as_str()).collect();
+        println!("  Platforms:        {}", plats.join(", "));
+    }
+
+    if let Some(ref p) = r.portability.value {
+        println!(
+            "  Portability:      windows_invalid_names={}, case_collisions={}, unicode_normalization_collisions={}, has_symlinks={}",
+            p.windows_invalid_names,
+            p.case_collisions,
+            p.unicode_normalization_collisions,
+            p.has_symlinks
+        );
+    }
+
+    if let Some(ref f) = r.file {
+        println!("\nFile Details (observed from catalog):");
+        println!("  Name:             {}", f.name);
+        println!("  Executable:       {}", if f.executable { "x" } else { "-" });
+        println!("  Size:             {}", format_bytes(f.size));
+        println!("  File digest:      {}", f.file_digest);
+        if let Some(ref md) = f.map_digest {
+            println!(
+                "  ChunkMap:         {} ({} chunks, {} distinct, profile {})",
+                md,
+                f.chunk_count,
+                format_bytes(f.distinct_chunk_bytes),
+                f.profile_id.unwrap_or(0)
+            );
+        } else {
+            println!("  ChunkMap:         (empty file; 0 chunks)");
+        }
+    } else if let Some(ref s) = r.symlink {
+        println!("\nSymlink Details (observed from catalog):");
+        println!("  Name:             {}", s.name);
+        println!("  Target:           -> {}", s.target);
+        println!("  Resolves in tree: {}", s.resolved_in_tree);
+    } else if let (Some(counts), Some(lbytes), Some(dbytes)) = (
+        &r.counts.value,
+        r.logical_bytes.value,
+        r.distinct_chunk_bytes.value,
+    ) {
+        let prof_note = if r.chunk_profiles.is_empty() {
+            String::new()
+        } else {
+            let ps: Vec<String> = r.chunk_profiles.iter().map(|p| p.to_string()).collect();
+            format!(" (chunk profile {})", ps.join(", "))
+        };
+        println!("\nTree Accounting (observed from catalog):");
+        println!(
+            "  Entries:          {} files ({} executable, {} empty), {} dirs, {} symlinks",
+            counts.files,
+            counts.executable_files,
+            counts.empty_files,
+            counts.directories,
+            counts.symlinks
+        );
+        println!("  Files if checked out:   {}", format_bytes(lbytes));
+        println!(
+            "  Distinct stored chunks: {}{prof_note}",
+            format_bytes(dbytes)
+        );
+    } else {
+        println!(
+            "\nTree Accounting:    skipped ({})",
+            r.counts
+                .reason
+                .as_deref()
+                .unwrap_or("artifact tree is not cached in local store")
+        );
+    }
+}
+
+fn print_ls_human(r: &LsReport, long: bool) {
+    for e in &r.entries {
+        if !long {
+            match e.kind {
+                "dir" => println!("{}/", e.path),
+                "symlink" => println!("{} -> {}", e.path, e.target.as_deref().unwrap_or("")),
+                _ => println!("{}", e.path),
+            }
+        } else {
+            match e.kind {
+                "dir" => {
+                    let td = short_digest(e.tree_digest.as_deref().unwrap_or(""));
+                    println!("{:<7} - {:>12}  {:<22}  {}/", "dir", "-", td, e.path);
+                }
+                "file" => {
+                    let ex = if e.executable == Some(true) { "x" } else { "-" };
+                    let sz = format_bytes(e.size.unwrap_or(0));
+                    let fd = short_digest(e.file_digest.as_deref().unwrap_or(""));
+                    println!("{:<7} {ex} {:>12}  {:<22}  {}", "file", sz, fd, e.path);
+                }
+                "symlink" => {
+                    let target = format!("-> {}", e.target.as_deref().unwrap_or(""));
+                    println!("{:<7} - {:>12}  {:<22}  {}", "symlink", "-", target, e.path);
+                }
+                other => println!("{other:<7} - {:>12}  {}", "-", e.path),
+            }
+        }
+    }
+}
+
+fn print_diff_human(r: &DiffReport, show_chunks: bool, stat: bool) {
+    println!("Comparing {} -> {}", r.left.input, r.right.input);
+    let left_dig = r
+        .left
+        .tree_digest
+        .value
+        .as_deref()
+        .map(short_digest)
+        .unwrap_or_else(|| format!("<{:?}>", r.left.tree_digest.status).to_lowercase());
+    let right_dig = r
+        .right
+        .tree_digest
+        .value
+        .as_deref()
+        .map(short_digest)
+        .unwrap_or_else(|| format!("<{:?}>", r.right.tree_digest.status).to_lowercase());
+    let left_meta = r
+        .left
+        .snapshot_id
+        .as_deref()
+        .or(r.left.path.as_deref())
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    let right_meta = r
+        .right
+        .snapshot_id
+        .as_deref()
+        .or(r.right.path.as_deref())
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    println!("  Left:   {left_dig}{left_meta}");
+    println!("  Right:  {right_dig}{right_meta}");
+    if r.folded_subtrees > 0 {
+        println!(
+            "  Merkle folding: skipped {} unchanged subtree(s)",
+            r.folded_subtrees
+        );
+    }
+
+    if r.identical {
+        println!("\nTrees are identical.");
+    } else if r.content_identical {
+        println!(
+            "\nContent is identical ({} file(s) with unobservable executable bits on host filesystem).",
+            r.summary.executable_unobservable
+        );
+    }
+
+    if !r.changes.is_empty() && !stat {
+        println!("\nChanges:");
+        for c in &r.changes {
+            match c.kind {
+                DiffChangeKind::Added => {
+                    let detail = match c.right_kind {
+                        Some("dir") => "(empty dir)".to_owned(),
+                        Some("symlink") => format!("symlink -> {}", c.right_target.as_deref().unwrap_or("")),
+                        _ => format!("+{}", format_bytes(c.right_size.unwrap_or(0))),
+                    };
+                    println!("  A  {:<36} {detail}", c.path);
+                }
+                DiffChangeKind::Removed => {
+                    let detail = match c.left_kind {
+                        Some("dir") => "(empty dir)".to_owned(),
+                        Some("symlink") => format!("symlink -> {}", c.left_target.as_deref().unwrap_or("")),
+                        _ => format!("-{}", format_bytes(c.left_size.unwrap_or(0))),
+                    };
+                    println!("  D  {:<36} {detail}", c.path);
+                }
+                DiffChangeKind::ModifiedContent => {
+                    let delta =
+                        c.right_size.unwrap_or(0) as i128 - c.left_size.unwrap_or(0) as i128;
+                    let chunk_note = c.chunk_delta.as_ref().map(|cd| {
+                        let total = cd.new_chunk_bytes + cd.reused_chunk_bytes;
+                        let pct = if total > 0 {
+                            (cd.reused_chunk_bytes as f64 / total as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        format!(
+                            "  (new chunks: {} / {}, {:.1}% reused)",
+                            format_bytes(cd.new_chunk_bytes),
+                            format_bytes(total),
+                            pct
+                        )
+                    }).unwrap_or_default();
+                    println!(
+                        "  M  {:<36} {}{chunk_note}",
+                        c.path,
+                        format_signed_bytes(delta)
+                    );
+                }
+                DiffChangeKind::ModifiedExecutable => {
+                    let l = if c.left_executable == Some(true) { "x" } else { "-" };
+                    let r = if c.right_executable == Some(true) { "x" } else { "-" };
+                    println!("  X  {:<36} mode: {l} -> {r} (content unchanged)", c.path);
+                }
+                DiffChangeKind::ModifiedSymlink => {
+                    println!(
+                        "  L  {:<36} symlink: {} -> {}",
+                        c.path,
+                        c.left_target.as_deref().unwrap_or(""),
+                        c.right_target.as_deref().unwrap_or("")
+                    );
+                }
+                DiffChangeKind::TypeChanged => {
+                    println!(
+                        "  T  {:<36} {} -> {}",
+                        c.path,
+                        c.left_kind.unwrap_or("?"),
+                        c.right_kind.unwrap_or("?")
+                    );
+                }
+                DiffChangeKind::ExecutableUnobservable => {
+                    println!(
+                        "  ?  {:<36} executable bit unobservable on host filesystem (content unchanged)",
+                        c.path
+                    );
+                }
+                DiffChangeKind::NonCanonical => {
+                    println!(
+                        "  !  {:<36} non-canonical ({}, side={}): {}",
+                        c.path,
+                        c.non_canonical_reason
+                            .map(|r| format!("{r:?}"))
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        c.side.unwrap_or("?"),
+                        c.detail.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            if show_chunks && let Some(ref cd) = c.chunk_delta {
+                for ch in &cd.chunks {
+                    let tag = match ch.reuse {
+                        ChunkReuseStatus::ReusedSameFile => "reused(same)",
+                        ChunkReuseStatus::ReusedOtherFile => "reused(other)",
+                        ChunkReuseStatus::New => "new",
+                    };
+                    println!(
+                        "       @{:>10}  {:>10}  {}  [{tag}]",
+                        ch.offset,
+                        format_bytes(u64::from(ch.length)),
+                        short_digest(&ch.chunk_digest)
+                    );
+                }
+            }
+        }
+    }
+
+    println!("\nSummary:");
+    println!(
+        "  Changes: {} added, {} removed, {} modified (content), {} modified (executable), {} symlink, {} type changed, {} exec unobservable, {} non-canonical",
+        r.summary.added,
+        r.summary.removed,
+        r.summary.modified_content,
+        r.summary.modified_executable,
+        r.summary.modified_symlink,
+        r.summary.type_changed,
+        r.summary.executable_unobservable,
+        r.summary.non_canonical,
+    );
+    println!(
+        "  Logical: {} net ({} added, {} removed, {} -> {} modified)",
+        format_signed_bytes(r.summary.net_logical_bytes_delta),
+        format_bytes(r.summary.added_logical_bytes),
+        format_bytes(r.summary.removed_logical_bytes),
+        format_bytes(r.summary.modified_left_logical_bytes),
+        format_bytes(r.summary.modified_right_logical_bytes),
+    );
+    match &r.summary.chunks.value {
+        Some(cs) => {
+            let source_note = match r.summary.chunks.source {
+                Some(loom::inspect::ObservationSource::CatalogIndex) => {
+                    "catalog index, zero blob reads"
+                }
+                _ => "in-memory FastCDC",
+            };
+            println!(
+                "  Chunks:  {} new ({} chunks), {} reused ({} chunks), {} removed ({} chunks) [{source_note}]",
+                format_bytes(cs.new_chunk_bytes),
+                cs.new_chunks,
+                format_bytes(cs.reused_chunk_bytes),
+                cs.reused_chunks,
+                format_bytes(cs.removed_chunk_bytes),
+                cs.removed_chunks,
+            );
+        }
+        None => {
+            println!(
+                "  Chunks:  skipped ({})",
+                r.summary
+                    .chunks
+                    .reason
+                    .as_deref()
+                    .unwrap_or("not computed")
+            );
+        }
+    }
+}
+
+fn print_config_check_human(r: &ConfigCheckReport) {
+    let manifest_status = if r.manifest_valid { "ok" } else { "invalid" };
+    let schema_str = r
+        .manifest_schema_version
+        .map(|v| format!("schema = {v}, "))
+        .unwrap_or_default();
+    println!(
+        "Manifest:  {} ({schema_str}{} artifact(s): {manifest_status})",
+        r.manifest_path,
+        r.artifacts.len()
+    );
+    if r.lockfile.present {
+        let lock_status = if r.lockfile.valid {
+            format!(
+                "{} synced, {} drifted, {} unlocked, {} stale",
+                r.lockfile.drift_summary.synced,
+                r.lockfile.drift_summary.drifted,
+                r.lockfile.drift_summary.unlocked,
+                r.lockfile.drift_summary.stale_in_lockfile,
+            )
+        } else {
+            "invalid".to_owned()
+        };
+        let lschema = r
+            .lockfile
+            .schema_version
+            .map(|v| format!("schema = {v}: "))
+            .unwrap_or_default();
+        println!("Lockfile:  {} ({lschema}{lock_status})", r.lockfile.path);
+    } else {
+        println!("Lockfile:  {} (absent)", r.lockfile.path);
+    }
+
+    for a in &r.artifacts {
+        let local_note = match (&a.local_source_path, &a.local_source_present) {
+            (Some(p), Some(obs)) if obs.value == Some(true) => format!(" [local source `{p}` ok]"),
+            (Some(p), Some(obs)) if obs.value == Some(false) => {
+                format!(" [local source `{p}` missing]")
+            }
+            (Some(p), Some(obs)) => format!(
+                " [local source `{p}` unreadable: {}]",
+                obs.reason.as_deref().unwrap_or("error")
+            ),
+            _ => String::new(),
+        };
+        println!(
+            "  {:<20} {}{local_note}",
+            a.name,
+            a.lock_state.human_label()
+        );
+    }
+
+    if !r.diagnostics.is_empty() {
+        println!("\nDiagnostics ({}):", r.diagnostics.len());
+        for d in &r.diagnostics {
+            println!("  [{}] {}: {}", d.code, d.field, d.message);
+            if let Some(ref help) = d.help {
+                println!("      help: {help}");
+            }
+        }
+    }
+}
+

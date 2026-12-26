@@ -73,6 +73,13 @@ pub enum LoomError {
     )]
     NotFound(String),
 
+    #[error("locked artifact `{artifact}` is not cached in the local store")]
+    #[diagnostic(
+        code(loom::store::not_cached),
+        help("Run `loom fetch --artifact {artifact}` to populate the local store.")
+    )]
+    NotCached { artifact: String },
+
     #[error("chunk not found: {0}")]
     #[diagnostic(
         code(loom::blob::not_found),
@@ -163,7 +170,7 @@ pub enum LoomError {
     #[error("`--json` is not supported for `loom {command}` in schema_version 1")]
     #[diagnostic(
         code(loom::cli::json_unsupported),
-        help("`--json` is supported for `status` (`cache`), `verify`, `gc`, `recover`, and `unpin`.")
+        help("`--json` is supported for `status` (`cache`), `inspect`, `ls`, `diff`, `config check`, `config schema`, `verify`, `gc`, `recover`, and `unpin`.")
     )]
     JsonUnsupported { command: String },
 
@@ -196,6 +203,13 @@ pub enum LoomError {
         help("Ensure no compilers, editors, or background tasks are modifying `{}` and retry. Your directory was left untouched.", path.display())
     )]
     QuiescenceViolation { path: PathBuf, detail: String },
+
+    #[error("diff aborted: directory `{path}` changed while reading ({detail})")]
+    #[diagnostic(
+        code(loom::diff::quiescence_violation),
+        help("Ensure no processes are mutating `{}` and retry `loom diff`.", path.display())
+    )]
+    DiffQuiescenceViolation { path: PathBuf, detail: String },
 
     #[error("insufficient free space on volume containing `{path}`: need at least {required_bytes} bytes, only {available_bytes} bytes available")]
     #[diagnostic(
@@ -298,6 +312,7 @@ impl LoomError {
             LoomError::Io(_)
             | LoomError::Network { .. }
             | LoomError::NotFound(_)
+            | LoomError::NotCached { .. }
             | LoomError::Catalog(_)
             | LoomError::StoreIncomplete { .. }
             | LoomError::UnindexedMeta { .. }
@@ -307,6 +322,7 @@ impl LoomError {
             | LoomError::TargetExists { .. }
             | LoomError::InsufficientSpace { .. }
             | LoomError::QuiescenceViolation { .. }
+            | LoomError::DiffQuiescenceViolation { .. }
             | LoomError::PinAlreadyExists { .. }
             | LoomError::InjectedCrash(_) => 1,
         }
@@ -335,6 +351,7 @@ impl LoomError {
             | LoomError::JsonUnsupported { .. } => ErrorCategory::PolicyRefusal,
             LoomError::Network { .. }
             | LoomError::NotFound(_)
+            | LoomError::NotCached { .. }
             | LoomError::Catalog(_)
             | LoomError::StoreIncomplete { .. }
             | LoomError::UnindexedMeta { .. }
@@ -344,6 +361,7 @@ impl LoomError {
             | LoomError::TargetExists { .. }
             | LoomError::InsufficientSpace { .. }
             | LoomError::QuiescenceViolation { .. }
+            | LoomError::DiffQuiescenceViolation { .. }
             | LoomError::PinAlreadyExists { .. }
             | LoomError::InjectedCrash(_) => ErrorCategory::General,
         }
@@ -363,6 +381,7 @@ impl LoomError {
             | LoomError::UnindexedMeta { path }
             | LoomError::SyncPrecondition { path, .. }
             | LoomError::QuiescenceViolation { path, .. }
+            | LoomError::DiffQuiescenceViolation { path, .. }
             | LoomError::InsufficientSpace { path, .. }
             | LoomError::RecipeInvalid { path, .. }
             | LoomError::LockfileDrift { path, .. } => Some(path.to_string_lossy().into_owned()),
@@ -376,7 +395,8 @@ impl LoomError {
             LoomError::AmbiguousRef { name }
             | LoomError::PinAlreadyExists { name }
             | LoomError::OfflineMiss { name } => Some(name.clone()),
-            LoomError::PlatformIncompatible { artifact, .. } => Some(artifact.clone()),
+            LoomError::NotCached { artifact }
+            | LoomError::PlatformIncompatible { artifact, .. } => Some(artifact.clone()),
             _ => None,
         };
         let op_uuid = match self {

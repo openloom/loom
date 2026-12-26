@@ -36,16 +36,16 @@ node tools/wt-prep/wt-prep.ts hydrate ../my-worktree --allow-fetch --verify --js
 
 ## Dogfooding Observations (Pressure on Loom's Primitives)
 
-Building `wt-prep` directly on Loom's Stage 3 CLI surfaced two crisp signals for
-[`ideas/preparing-independent-project-workspaces.md`](../../docs/rfcs/ideas/preparing-independent-project-workspaces.md):
+Building `wt-prep` directly on Loom's CLI surfaced two crisp signals:
 
 1. **`loom status --json` worked cleanly on the first try** for non-creating
    warmth checks (`store.state`, `drift_state`, `cached.value`,
    `locked_tree_digest`) — zero screen-scraping needed.
-2. **Idempotent re-hydration gap to watch in daily use:** Once a destination
-   directory already exists (`non_empty_existing`), `wt-prep` refuses cleanly
-   rather than overwriting. Because Loom does not yet expose a fast read-only
-   `loom tree-hash <dir>` or `loom diff lock:<name> <dir>` command, a wrapper
-   cannot tell whether an existing `.tools/llvm` directory already matches
-   `locked_tree_digest` cleanly vs. has local edits — strong motivation for
-   [`ideas/browsing-and-comparing-artifact-trees.md`](../../docs/rfcs/ideas/browsing-and-comparing-artifact-trees.md).
+2. **Idempotent re-hydration gap — now closed by RFC 0007 (`loom diff`):**
+   Initially, once a destination directory existed (`non_empty_existing`),
+   `wt-prep` had to refuse blindly because Loom lacked a read-only
+   stored-vs-live comparison. With RFC 0007's `loom diff lock:<name> path:<dir>
+   --stat --json`, `wt-prep` now verifies existing directories read-only:
+   clean matches (`already_hydrated`) are skipped idempotently, while local
+   edits or non-canonical entries (`dirty_existing`) refuse to clobber and
+   surface the exact changed paths.

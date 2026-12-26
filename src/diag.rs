@@ -53,6 +53,24 @@ pub enum LoomWarning {
         target: PathBuf,
         summary: String,
     },
+    /// `loom diff` compared two trees whose files were chunked under distinct
+    /// chunking profiles, reducing physical chunk reuse.
+    MixedChunkProfiles {
+        left_profiles: Vec<u32>,
+        right_profiles: Vec<u32>,
+    },
+    /// `loom inspect` detected a mismatch between a cached tree's computed
+    /// `PortabilityFacts` and the facts recorded in `loom.lock`.
+    PortabilityFactsMismatch {
+        artifact: String,
+        detail: String,
+    },
+    /// `loom config check` found a local `source = { path = "..." }` file that
+    /// is not currently present on disk.
+    MissingLocalSource {
+        artifact: String,
+        path: PathBuf,
+    },
 }
 
 /// Stable JSON representation of [`LoomWarning`] (`schema_version = 1`, RFC 0005 §3).
@@ -76,6 +94,8 @@ pub struct SerializedWarning {
     pub target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
 }
 
 impl LoomWarning {
@@ -91,6 +111,11 @@ impl LoomWarning {
                 "loom::warning::readonly_store_skipped_recovery"
             }
             LoomWarning::StartupRecoveryApplied { .. } => "loom::warning::startup_recovery_applied",
+            LoomWarning::MixedChunkProfiles { .. } => "loom::warning::mixed_chunk_profiles",
+            LoomWarning::PortabilityFactsMismatch { .. } => {
+                "loom::warning::portability_facts_mismatch"
+            }
+            LoomWarning::MissingLocalSource { .. } => "loom::warning::missing_local_source",
         }
     }
 
@@ -133,6 +158,19 @@ impl LoomWarning {
                 target,
                 summary,
             } => format!("{summary} (sync {op_uuid} for `{}`)", target.display()),
+            LoomWarning::MixedChunkProfiles {
+                left_profiles,
+                right_profiles,
+            } => format!(
+                "comparing trees with different chunking profiles (left={left_profiles:?}, right={right_profiles:?}); physical chunk reuse is reduced across distinct profiles"
+            ),
+            LoomWarning::PortabilityFactsMismatch { artifact, detail } => format!(
+                "cached tree portability facts for `{artifact}` differ from `loom.lock`: {detail}"
+            ),
+            LoomWarning::MissingLocalSource { artifact, path } => format!(
+                "local source file `{}` for artifact `{artifact}` does not currently exist on disk",
+                path.display()
+            ),
         }
     }
 
@@ -148,6 +186,7 @@ impl LoomWarning {
             op_uuid: None,
             target: None,
             summary: None,
+            artifact: None,
         };
         match self {
             LoomWarning::DroppedSyncMetadata {
@@ -179,6 +218,15 @@ impl LoomWarning {
                 sw.target = Some(target.to_string_lossy().into_owned());
                 sw.summary = Some(summary.clone());
             }
+            LoomWarning::MixedChunkProfiles { .. } => {}
+            LoomWarning::PortabilityFactsMismatch { artifact, detail } => {
+                sw.artifact = Some(artifact.clone());
+                sw.detail = Some(detail.clone());
+            }
+            LoomWarning::MissingLocalSource { artifact, path } => {
+                sw.artifact = Some(artifact.clone());
+                sw.path = Some(path.to_string_lossy().into_owned());
+            }
         }
         sw
     }
@@ -190,6 +238,7 @@ impl LoomWarning {
             sw.path
                 .or(sw.target)
                 .or(sw.rel_path)
+                .or(sw.artifact)
                 .unwrap_or_default(),
             sw.op_uuid.unwrap_or_default(),
             sw.message,
@@ -241,6 +290,18 @@ impl WarningCollector {
         out
     }
 
+    /// Drain and return deterministically sorted, deduplicated warnings.
+    pub fn drain_sorted(&self) -> Vec<LoomWarning> {
+        let mut guard = self
+            .warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut out = std::mem::take(&mut *guard);
+        out.sort_by_key(LoomWarning::sort_key);
+        out.dedup();
+        out
+    }
+
     /// Consume the collector and return deterministically sorted, deduplicated warnings.
     pub fn into_sorted_vec(self) -> Vec<LoomWarning> {
         let mut out = self
@@ -259,6 +320,12 @@ impl WarningCollector {
 pub struct InspectionOutcome<T> {
     pub data: T,
     pub warnings: Vec<LoomWarning>,
+}
+
+impl<T> InspectionOutcome<T> {
+    pub fn new(data: T, warnings: Vec<LoomWarning>) -> Self {
+        Self { data, warnings }
+    }
 }
 
 impl fmt::Display for LoomWarning {
@@ -311,6 +378,11 @@ impl fmt::Display for LoomWarning {
                 "loom recover: {summary} (sync {op_uuid} for `{}`)",
                 target.display()
             ),
+            LoomWarning::MixedChunkProfiles { .. }
+            | LoomWarning::PortabilityFactsMismatch { .. }
+            | LoomWarning::MissingLocalSource { .. } => {
+                write!(f, "loom: warning: {}", self.plain_message())
+            }
         }
     }
 }

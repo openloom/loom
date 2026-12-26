@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -66,7 +66,48 @@ export interface LoomStatusEnvelope {
   error: { code: string; category: string; message: string; help?: string } | null;
 }
 
-export type WorktreeDestState = 'absent' | 'empty_dir' | 'non_empty_existing';
+export interface LoomDiffChange {
+  path: string;
+  kind:
+    | 'added'
+    | 'removed'
+    | 'modified_content'
+    | 'modified_executable'
+    | 'modified_symlink'
+    | 'type_changed'
+    | 'executable_unobservable'
+    | 'non_canonical';
+  non_canonical_reason?: string;
+  detail?: string;
+}
+
+export interface LoomDiffEnvelope {
+  schema_version: number;
+  ok: boolean;
+  command: string;
+  data: {
+    left: {
+      kind: 'stored' | 'live_directory';
+      executable_bits: LoomObservation<boolean>;
+    };
+    right: {
+      kind: 'stored' | 'live_directory';
+      executable_bits: LoomObservation<boolean>;
+    };
+    identical: boolean;
+    content_identical: boolean;
+    changes: LoomDiffChange[];
+  } | null;
+  warnings: Array<{ code: string; message: string }>;
+  error: { code: string; category: string; message: string; help?: string } | null;
+}
+
+export type WorktreeDestState =
+  | 'absent'
+  | 'empty_dir'
+  | 'already_hydrated'
+  | 'dirty_existing'
+  | 'non_empty_existing';
 
 export interface CheckArtifactEntry {
   name: string;
@@ -75,6 +116,7 @@ export interface CheckArtifactEntry {
   drift_state: string;
   cached: boolean;
   worktree_state: WorktreeDestState;
+  dirty_paths?: string[];
   ready_offline: boolean;
   blocker: string | null;
 }
@@ -97,6 +139,7 @@ export interface HydrateArtifactReceipt {
   dest: string;
   tree_digest: string;
   fetched: boolean;
+  skipped_already_hydrated: boolean;
   elapsed_ms: number;
 }
 
@@ -128,8 +171,9 @@ function validateRelativeTarget(worktreeDir: string, rawDest: string): string {
   if (/^[a-zA-Z]:/.test(trimmed)) {
     throw new Error(`Invalid target path "${rawDest}": drive-letter paths are not allowed.`);
   }
-  const normalized = normalize(trimmed).replaceAll('\\', '/');
+  const normalized = normalize(trimmed).replaceAll('\\', '/').replace(/\/+$/, '');
   if (
+    !normalized ||
     normalized === '.' ||
     normalized === '..' ||
     normalized.startsWith('../') ||
@@ -172,17 +216,60 @@ export function loadTargetMap(worktreeDir: string, cliMaps: Record<string, strin
   return targets;
 }
 
-function inspectDestState(worktreeDir: string, relDest: string): WorktreeDestState {
+function inspectDestState(worktreeDir: string, relDest: string): {
+  state: 'absent' | 'empty_dir' | 'non_empty_dir' | 'symlink' | 'non_dir';
+  abs: string;
+} {
   const abs = join(worktreeDir, relDest);
-  if (!existsSync(abs)) {
-    return 'absent';
+  let st;
+  try {
+    st = lstatSync(abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { state: 'absent', abs };
+    }
+    throw err;
   }
-  const st = statSync(abs);
+  if (st.isSymbolicLink()) {
+    return { state: 'symlink', abs };
+  }
   if (!st.isDirectory()) {
-    return 'non_empty_existing';
+    return { state: 'non_dir', abs };
   }
   const entries = readdirSync(abs);
-  return entries.length === 0 ? 'empty_dir' : 'non_empty_existing';
+  return { state: entries.length === 0 ? 'empty_dir' : 'non_empty_dir', abs };
+}
+
+export function runLoomDiffAgainstLive(
+  loomBin: string,
+  store: string | undefined,
+  worktreeDir: string,
+  artifactName: string,
+  absDest: string,
+): LoomDiffEnvelope {
+  const res = runLoom(loomBin, store, worktreeDir, [
+    'diff',
+    `lock:${artifactName}`,
+    `path:${absDest}`,
+    '--stat',
+    '--json',
+  ]);
+  let env: LoomDiffEnvelope;
+  try {
+    env = JSON.parse(res.stdout.trim()) as LoomDiffEnvelope;
+  } catch (e) {
+    throw new Error(
+      `loom diff --json did not return valid JSON (exit ${res.code}): ${res.stderr || res.stdout} (${String(e)})`,
+    );
+  }
+  if (env.schema_version !== 1) {
+    throw new Error(`Unsupported loom JSON schema_version ${env.schema_version} (expected 1).`);
+  }
+  if (!env.ok || !env.data) {
+    const detail = env.error ? `${env.error.code}: ${env.error.message}` : `exit ${res.code}`;
+    throw new Error(`loom diff failed (${detail})`);
+  }
+  return env;
 }
 
 function runLoom(
@@ -255,9 +342,15 @@ export function checkWorktree(opts: WtPrepOptions): CheckReport {
 
   for (const [name, dest] of Object.entries(targets)) {
     const art = byName.get(name);
-    const worktreeState = inspectDestState(worktreeDir, dest);
+    const destInfo = inspectDestState(worktreeDir, dest);
 
     if (!art) {
+      const worktreeState: WorktreeDestState =
+        destInfo.state === 'absent'
+          ? 'absent'
+          : destInfo.state === 'empty_dir'
+            ? 'empty_dir'
+            : 'non_empty_existing';
       driftedOrMissing.push(name);
       artifacts.push({
         name,
@@ -274,12 +367,12 @@ export function checkWorktree(opts: WtPrepOptions): CheckReport {
 
     const cached = art.cached.status === 'observed' && art.cached.value === true;
     let blocker: string | null = null;
-
-    if (
+    const isDrifted =
       art.drift_state === 'lockfile_drifted' ||
       art.drift_state === 'unlocked' ||
-      art.drift_state === 'stale_in_lockfile'
-    ) {
+      art.drift_state === 'stale_in_lockfile';
+
+    if (isDrifted) {
       driftedOrMissing.push(name);
       blocker = `artifact "${name}" has drift_state=${art.drift_state} (run \`loom lock\` first)`;
     } else if (!cached) {
@@ -287,7 +380,52 @@ export function checkWorktree(opts: WtPrepOptions): CheckReport {
       blocker = `artifact "${name}" is not cached in local store (run \`loom fetch --frozen\` or pass --allow-fetch)`;
     }
 
-    if (worktreeState === 'non_empty_existing') {
+    let worktreeState: WorktreeDestState;
+    let dirtyPaths: string[] | undefined;
+
+    if (destInfo.state === 'absent') {
+      worktreeState = 'absent';
+    } else if (destInfo.state === 'empty_dir') {
+      worktreeState = 'empty_dir';
+    } else if (destInfo.state === 'symlink') {
+      worktreeState = 'non_empty_existing';
+      blockedDestinations.push(dest);
+      blocker = blocker
+        ? `${blocker}; destination "${dest}" is a symlink (refusing to traverse or overwrite)`
+        : `destination "${dest}" is a symlink (refusing to traverse or overwrite)`;
+    } else if (destInfo.state === 'non_dir') {
+      worktreeState = 'non_empty_existing';
+      blockedDestinations.push(dest);
+      blocker = blocker
+        ? `${blocker}; destination "${dest}" exists and is not a directory`
+        : `destination "${dest}" exists and is not a directory`;
+    } else if (cached && !isDrifted) {
+      // Verify whether the existing non-empty directory already matches `lock:<name>` cleanly!
+      const diffEnv = runLoomDiffAgainstLive(
+        opts.loomBin,
+        opts.store,
+        worktreeDir,
+        name,
+        destInfo.abs,
+      );
+      const diff = diffEnv.data!;
+      const cleanMatch =
+        diff.identical ||
+        (diff.content_identical && diff.right.executable_bits.status === 'not_tested');
+      if (cleanMatch) {
+        worktreeState = 'already_hydrated';
+      } else {
+        worktreeState = 'dirty_existing';
+        dirtyPaths = diff.changes
+          .filter((c) => c.kind !== 'executable_unobservable')
+          .map((c) => c.path);
+        blockedDestinations.push(dest);
+        const preview = dirtyPaths.slice(0, 5).join(', ');
+        const suffix = dirtyPaths.length > 5 ? ` (+${dirtyPaths.length - 5} more)` : '';
+        blocker = `destination "${dest}" has local changes (${preview}${suffix})`;
+      }
+    } else {
+      worktreeState = 'non_empty_existing';
       blockedDestinations.push(dest);
       blocker = blocker
         ? `${blocker}; destination "${dest}" already exists and is non-empty`
@@ -301,6 +439,7 @@ export function checkWorktree(opts: WtPrepOptions): CheckReport {
       drift_state: art.drift_state,
       cached,
       worktree_state: worktreeState,
+      ...(dirtyPaths ? { dirty_paths: dirtyPaths } : {}),
       ready_offline: blocker === null,
       blocker,
     });
@@ -333,9 +472,11 @@ export function hydrateWorktree(opts: WtPrepOptions): HydrateReport {
     );
   }
   if (report.blocked_destinations.length > 0) {
-    throw new Error(
-      `Refusing to overwrite non-empty destination(s): ${report.blocked_destinations.join(', ')}.`,
-    );
+    const details = report.artifacts
+      .filter((a) => report.blocked_destinations.includes(a.dest))
+      .map((a) => a.blocker ?? a.dest)
+      .join('; ');
+    throw new Error(`Refusing to overwrite non-empty destination(s): ${details}.`);
   }
   if (report.needs_fetch.length > 0 && !opts.allowFetch) {
     throw new Error(
@@ -346,6 +487,18 @@ export function hydrateWorktree(opts: WtPrepOptions): HydrateReport {
   const receipts: HydrateArtifactReceipt[] = [];
   for (const item of report.artifacts) {
     const t0 = Date.now();
+    if (item.worktree_state === 'already_hydrated') {
+      receipts.push({
+        name: item.name,
+        dest: item.dest,
+        tree_digest: item.locked_tree_digest ?? '',
+        fetched: false,
+        skipped_already_hydrated: true,
+        elapsed_ms: Date.now() - t0,
+      });
+      continue;
+    }
+
     let fetched = false;
 
     if (!item.cached) {
@@ -384,6 +537,7 @@ export function hydrateWorktree(opts: WtPrepOptions): HydrateReport {
       dest: item.dest,
       tree_digest: item.locked_tree_digest ?? '',
       fetched,
+      skipped_already_hydrated: false,
       elapsed_ms: Date.now() - t0,
     });
   }
@@ -480,8 +634,12 @@ function main(): void {
           `Hydrated ${receipt.artifacts.length} artifact(s) into ${receipt.worktree_dir} in ${receipt.total_elapsed_ms} ms:`,
         );
         for (const a of receipt.artifacts) {
-          const fetchNote = a.fetched ? ' [fetched]' : ' [offline]';
-          console.log(`  ${a.name.padEnd(18)} -> ${a.dest.padEnd(24)} ${a.tree_digest.slice(0, 18)}… (${a.elapsed_ms} ms)${fetchNote}`);
+          const modeNote = a.skipped_already_hydrated
+            ? ' [clean — skipped]'
+            : a.fetched
+              ? ' [fetched]'
+              : ' [offline]';
+          console.log(`  ${a.name.padEnd(18)} -> ${a.dest.padEnd(24)} ${a.tree_digest.slice(0, 18)}… (${a.elapsed_ms} ms)${modeNote}`);
         }
       }
       process.exitCode = 0;
