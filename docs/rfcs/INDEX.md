@@ -4,7 +4,11 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5 | 0 | 0 | 6 | 0 | 0 |
+| 4 | 1 | 0 | 6 | 0 | 0 |
+
+## Proposals (Stage 1)
+
+- [0007: Browsing and Comparing Artifact Trees](0007-browsing-and-comparing-artifact-trees.md)
 
 ## Available (Stage 3)
 
@@ -17,7 +21,6 @@
 
 ## Ideas (Stage 0)
 
-- [Browsing and Comparing Artifact Trees](ideas/browsing-and-comparing-artifact-trees.md)
 - [Filesystem Readiness and Store Compatibility](ideas/filesystem-readiness-and-store-compatibility.md)
 - [Interactive Local Store Explorer](ideas/interactive-local-store-explorer.md)
 - [Preparing Independent Project Workspaces](ideas/preparing-independent-project-workspaces.md)

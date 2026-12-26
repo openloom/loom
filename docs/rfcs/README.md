@@ -40,10 +40,10 @@ Stage 4 (`recommended`) freeze and surface any missing primitives honestly:
 Once real dogfooding validates `0001`–`0006` and clarifies what `wt-prep` and
 daily work actually miss:
 
-- **Tree browsing & filesystem readiness (`ideas/browsing-and-comparing-artifact-trees.md`,
+- **Tree browsing & filesystem readiness ([RFC 0007](0007-browsing-and-comparing-artifact-trees.md),
   `ideas/filesystem-readiness-and-store-compatibility.md`):**
-  Evaluate `0 -> 1` promotion for `loom inspect`/`ls`/`diff` and passive
-  `loom doctor` / `--probe`.
+  Steer RFC 0007 (`loom inspect`/`ls`/`diff`/`config`) through Stage 1 -> 2 and
+  evaluate `0 -> 1` promotion for passive `loom doctor` / `--probe`.
 - **Interactive browser explorer (`ideas/interactive-local-store-explorer.md`):**
   Build daemonless browser instruments directly over `loom status --all --json`
   and `RetentionAnalysis`.
@@ -80,9 +80,10 @@ daily work actually miss:
 - **[Idea: Public Guides and Executable Specimens](ideas/public-guides-and-executable-specimens.md)**
   (`stage: idea`) — Hosted + offline `loom docs` guides, honest positioning,
   and runnable/interactive specimens.
-- **[Idea: Browsing and Comparing Artifact Trees](ideas/browsing-and-comparing-artifact-trees.md)**
-  (`stage: idea`) — `loom inspect`, `loom ls`, Merkle-folded `loom diff`, and
-  `loom config check|schema` for terminal, editor, and agent workflows.
+- **[RFC 0007: Browsing and Comparing Artifact Trees](0007-browsing-and-comparing-artifact-trees.md)**
+  (`stage: proposal`) — `loom inspect`, `loom ls`, Merkle-folded & live-directory
+  `loom diff`, and offline `loom config check|schema` for terminal, worktree,
+  editor, and agent workflows.
 - **[Idea: Interactive Local Store Explorer](ideas/interactive-local-store-explorer.md)**
   (`stage: idea`) — Daemonless browser instruments for shared storage, CoW
   independence, binary chunk diffs, and sync recovery timelines.
