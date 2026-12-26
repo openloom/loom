@@ -1,80 +1,79 @@
 ---
 title: First Five Minutes
-description: Try independent checkouts, edits, verification, and declarative recipes with zero network access.
+description: Try independent checkouts, edits, verification, and a locked tarball without touching ~/.loom or the network.
 ---
 
-You can try Loom in an isolated directory without touching `~/.loom` or
-connecting to the network.
+Try Loom in a temporary directory without touching `~/.loom` or connecting to
+the network.
 
-## 1. Independent checkouts from a local directory
+## 1. Check out two independent copies of a directory
 
 ```sh
 mkdir loom-demo && cd loom-demo
 export LOOM_STORE="$PWD/store"
 
-mkdir fixture
-printf 'original\n' > fixture/sample.txt
+mkdir -p sdk/include
+printf '#define MAX 320\n' > sdk/include/limits.h
 
-loom ingest fixture --name baseline
-loom checkout pin:baseline attempt-a
-loom checkout pin:baseline attempt-b
+loom ingest sdk --name sdk-19.1
+loom checkout pin:sdk-19.1 main-wt
+loom checkout pin:sdk-19.1 feature-wt
 ```
 
-Now modify one checkout and compare it with the other:
+Edit the header in `feature-wt` and compare it with `main-wt`:
 
 ```sh
-printf 'changed\n' > attempt-a/sample.txt
+printf '#define MAX 999\n' > feature-wt/include/limits.h
 
-cat attempt-a/sample.txt   # changed
-cat attempt-b/sample.txt   # original
+cat feature-wt/include/limits.h   # #define MAX 999
+cat main-wt/include/limits.h      # #define MAX 320
 loom verify
 loom status --all
 ```
 
-`attempt-a` and `attempt-b` are ordinary directories. On APFS (macOS), XFS/btrfs
-(Linux), or Windows 11 Dev Drive (ReFS), single-chunk files share physical
-extents until you write to them; on ext4 or NTFS, Loom streams verified copies
-automatically. Either way, editing `attempt-a` cannot alter `attempt-b` or the
+Both checkouts are ordinary directories. On APFS (macOS), XFS/btrfs (Linux),
+and Windows 11 Dev Drive (ReFS), single-chunk files share physical disk blocks
+until you edit one; on ext4 or NTFS, Loom copies and verifies them
+automatically. Either way, editing `feature-wt` cannot change `main-wt` or the
 store.
 
-## 2. Declare, lock, and materialize an archive recipe
+## 2. Lock a tarball and check it out offline
 
-Create a small archive and a `loom.toml` manifest next to it:
+Pack a small tarball and point `loom.toml` at it:
 
 ```sh
-mkdir -p fixtures/src
-printf 'hello from corpus\n' > fixtures/src/data.txt
-tar -czf fixtures/corpus.tar.gz -C fixtures src
+mkdir -p release/llvm-19.1/include
+printf '#define MAX 320\n' > release/llvm-19.1/include/limits.h
+tar -czf release/llvm-19.1.tar.gz -C release llvm-19.1
 ```
 
 ```toml
 # loom.toml
 schema = 1
 
-[artifacts.corpus]
+[artifacts.llvm]
 platforms = ["linux", "macos", "windows"]
-source = { path = "fixtures/corpus.tar.gz" }
+source = { path = "release/llvm-19.1.tar.gz" }
 transforms = [
   { op = "gunzip" },
   { op = "untar" },
-  { op = "strip_prefix", prefix = "src" },
+  { op = "strip_prefix", prefix = "llvm-19.1" },
 ]
 ```
 
-Resolve and lock the recipe, then check it out offline:
+Lock the archive, then check it out offline into a working directory:
 
 ```sh
 loom lock
 loom fetch --frozen
-loom checkout --offline --frozen lock:corpus ./test-input
+loom checkout --offline --frozen lock:llvm .tools/llvm
 ```
 
-A subtle detail worth noticing on your first run: `loom lock` already cached
-`corpus` in your local store while computing its canonical tree digest, so
-`loom fetch --frozen` reports `[hit]` immediately on the same machine. Point
-`LOOM_STORE` at a fresh directory and run `loom fetch --frozen` again to see
-cold acquisition verified against `loom.lock`.
+Because `loom lock` cached the unpacked tree while computing its digest,
+`loom fetch --frozen` hits the local store immediately (`[hit]`). Point
+`LOOM_STORE` at an empty directory and re-run `loom fetch --frozen` to watch a
+cold machine unpack and verify the archive against `loom.lock`.
 
-If you edit `loom.toml` (for example, changing `strip_prefix`) without running
-`loom lock`, `--frozen` refuses to continue instead of silently checking out a
-mismatched tree.
+If someone edits `loom.toml` (for example, changing `strip_prefix`) without
+re-running `loom lock`, `--frozen` exits with status `2` instead of silently
+checking out a mismatched tree.

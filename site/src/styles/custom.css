@@ -25,7 +25,10 @@
 }
 
 /* Baseline 2026 typographic polish: balanced headings, pretty prose wrapping
-   (preventing orphan words), and unbroken short inline code tokens. */
+   (preventing orphan words), and unbroken short inline code tokens.
+   Note: Starlight sets `.sl-heading-wrapper > :first-child { display: inline; }`,
+   so `text-wrap: balance` must live on `.sl-heading-wrapper` (the block box). */
+.sl-heading-wrapper,
 .sl-markdown-content h1,
 .sl-markdown-content h2,
 .sl-markdown-content h3,

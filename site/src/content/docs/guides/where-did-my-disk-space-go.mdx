@@ -64,14 +64,16 @@ loom gc --interactive
 loom gc --prune-cache
 ```
 
-When you create a Tier 1 pin, you can attach a short note so your future self
-knows why it is pinned:
+When you create a Tier 1 pin, attach a short note so you remember why it is
+protected:
 
 ```sh
 loom pin lock:sdk --name release-2.3-sdk --reason "offline bisect for ticket #4812"
 ```
 
-**One honest filesystem caveat:** deleting a chunk file from `~/.loom/store`
-reduces Loom's stored chunk total immediately, but on APFS, XFS, or ReFS the OS
-only reclaims the underlying disk blocks once no independent copy-on-write
-checkout still references those extents.
+## Stored bytes vs. OS free space
+
+Deleting a chunk file from `~/.loom/store` reduces Loom's stored chunk total
+immediately. On APFS, XFS, btrfs, or ReFS, the OS reclaims the underlying disk
+blocks once no independent copy-on-write checkout still references those
+extents.

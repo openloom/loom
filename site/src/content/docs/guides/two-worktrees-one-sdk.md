@@ -9,8 +9,8 @@ symlinks or hardlinks breaks the moment one branch patches a header, writes a
 cache file, or runs `chmod`. Copying a 3 GiB SDK into every worktree wastes
 disk and minutes.
 
-Loom sits in the middle: **one local content-addressed store, independent
-ordinary files in each worktree.**
+Loom gives you one local chunk store and ordinary writable files in every
+worktree.
 
 ## 1. Lock the SDK once in your repository
 
@@ -35,13 +35,13 @@ archive, checks that every filename is safe on all declared `platforms` (for
 example, catching Windows case collisions like `Include/Foo.h` vs
 `include/foo.h` even if you locked on Linux), and writes `loom.lock`.
 
-## 2. Populate two worktrees offline
+## 2. Check out into both worktrees offline
 
 ```sh
 # Warm the local store once on this machine
 loom fetch --frozen
 
-# Provision worktree A and worktree B with zero network access
+# Check out independent copies into both worktrees offline
 loom checkout --manifest ../wt-a/loom.toml --offline --frozen lock:sdk ../wt-a/.tools/sdk
 loom checkout --manifest ../wt-b/loom.toml --offline --frozen lock:sdk ../wt-b/.tools/sdk
 ```
