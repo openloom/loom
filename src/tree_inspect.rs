@@ -1516,31 +1516,23 @@ fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
 }
 
 fn is_nofollow_race_err(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        return true;
-    }
     #[cfg(unix)]
-    {
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return true;
-        }
-    }
-    false
+    let extra = e.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(not(unix))]
+    let extra = false;
+    e.kind() == std::io::ErrorKind::NotFound || extra
 }
 
 fn is_plain_regular_file(meta: &fs::Metadata) -> bool {
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-        return false;
-    }
     #[cfg(windows)]
-    {
+    let is_reparse = {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    true
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse = false;
+    meta.file_type().is_file() && !meta.file_type().is_symlink() && !is_reparse
 }
 
 fn hash_live_file_with_quiescence(
