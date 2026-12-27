@@ -6,15 +6,16 @@ description: Everyday commands, local snapshot and sync commands, store health a
 All commands accept `--store <PATH>` (or `LOOM_STORE`; defaults to
 `~/.loom/store/v1`).
 
-Commands that inspect or manage store state (`status`/`cache`, `verify`, `gc`,
-`recover`, and `unpin` — both with and without `--dry-run`) also accept
-`--json` to emit a single `schema_version = 1` JSON document on `stdout` with
-empty `stderr`.
+Commands that inspect, compare, validate, or manage store state
+(`status`/`cache`, `inspect`, `ls`, `diff`, `config check`, `config schema`,
+`verify`, `gc`, `recover`, and `unpin` — both with and without `--dry-run`)
+also accept `--json` to emit a single `schema_version = 1` JSON document on
+`stdout` with empty `stderr`.
 
-Commands that resolve a project manifest (`status`, `lock`, `fetch`,
-`checkout`, and `pin`) walk upward from the current directory to the nearest
-enclosing `loom.toml` or `loom.lock`, stopping at a `.git` boundary, unless
-`--manifest <path>` is passed explicitly.
+Commands that resolve a project manifest (`status`, `inspect`, `ls`, `diff`,
+`config check`, `lock`, `fetch`, `checkout`, and `pin`) walk upward from the
+current directory to the nearest enclosing `loom.toml` or `loom.lock`, stopping
+at a `.git` boundary, unless `--manifest <path>` is passed explicitly.
 
 ## Everyday
 
@@ -24,6 +25,16 @@ enclosing `loom.toml` or `loom.lock`, stopping at a `.git` boundary, unless
 | `loom status [--all] [--manifest <path>] [--reconcile-disk] [--max-columns <N>] [--no-truncate]` *(alias: `loom cache`)* | Strictly non-creating inspection. Defaults to the enclosing workspace (7-state drift + 5-quantity chunk partition) or concise store summary outside a project; `--all` shows all Tier 1 pins, Tier 2 workspaces, Tier 3 cache, attention items, and the disjoint shared chunk-set incidence matrix. |
 | `loom fetch [--manifest <path>] [--artifact <name>] [--frozen]` | Pre-populate the local store from `loom.lock` without writing a working tree. |
 | `loom lock [--manifest <path>] [--artifact <name>] [--update]` | Resolve `loom.toml`, verify declared `platforms`, cache artifacts, and write `loom.lock` atomically. |
+
+## Inspect & Compare
+
+| Command | Purpose |
+| --- | --- |
+| `loom inspect [--manifest <path>] <ref>[:<subpath>]` | Read-only identity, pin, lockfile provenance, portability, and catalog-indexed tree/file/symlink accounting. Succeeds (`exit 0`) with partial lockfile metadata for uncached `lock:<name>` roots even on an absent store. |
+| `loom ls [-R\|--recursive] [--max-depth <N>] [-l\|--long] [--manifest <path>] <ref>[:<subpath>]` | List entries in a stored artifact directory or subtree in canonical raw UTF-8 byte order without touching `chunks/` or checking out files. Renders executable bits honestly as `x` or `-`. |
+| `loom diff [--chunks] [--stat] [--manifest <path>] <left> <right>` | Compare two stored references, a stored reference against a live local directory, or two live local directories (`path:<dir>` or unambiguous syntactic paths like `./dir`, `/abs/dir`, `C:\dir`). Uses $O(1)$ Merkle folding and zero-blob catalog chunk deltas for stored trees, parallel BLAKE3 + quiescence checks + structured `non_canonical` reporting for live directories, and always exits `0` on a completed diff (`data.identical` / `data.content_identical` in `--json`). |
+| `loom config check [--manifest <path>] [--frozen]` | Purely offline validation of `loom.toml` (and any sibling `loom.lock`) without opening the store or network. Collects all diagnostics in one pass and enforces lockfile parity under `--frozen` (`exit 2`). |
+| `loom config schema [--target manifest\|lock]` | Emit canonical JSON Schema Draft 2020-12 for `loom.toml` (default) or `loom.lock` directly to `stdout` (for Taplo / VS Code), or wrapped in the standard envelope when `--json` is passed. |
 
 ## Local Snapshots & Sync
 
@@ -49,7 +60,7 @@ Loom uses a four-value exit-code table identically in human and `--json` modes:
 
 | Exit Code | Meaning |
 | --- | --- |
-| **`0`** | Success (including `loom status` and `loom gc --dry-run` on an absent store). |
-| **`1`** | General, I/O, or incomplete store error (such as missing/uninitialized `catalog.sqlite`, or `loom verify` on an absent store). |
+| **`0`** | Success (including `loom status` and `loom gc --dry-run` on an absent store, `loom inspect lock:<name>` on an uncached root, and `loom diff` whether trees match or differ). |
+| **`1`** | General, I/O, or incomplete store error (such as missing/uninitialized `catalog.sqlite`, `loom verify` on an absent store, uncached `loom ls`/`diff` `lock:<name>`, invalid `loom.toml`, or a live-diff quiescence race). |
 | **`2`** | Policy, integrity, or compatibility refusal (`--frozen` drift, `--offline` miss, digest/index mismatch, newer store schema, read-only uncheckpointed WAL, `--interactive` without a TTY, or `--json` on an unsupported command). |
 | **`3`** | Ambiguous sync recovery (State 4 journal requiring manual inspection and `loom recover --ack-manual`). |

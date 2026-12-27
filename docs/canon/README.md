@@ -29,13 +29,16 @@ in `docs/per/`.
   decoupled HTTPS/local/raw/TAR/ZIP acquisition & trust boundaries, `loom lock`
   / `loom fetch`, and three-tier GDSF GC + opportunistic auto-GC (distilled from
   [RFC 0004](../rfcs/0004-declarative-recipes-and-retention.md)).
-- **[Read-Only Inspection, Structured Reports, and Workspace Disk Accounting](inspection-and-accounting.md)** —
+- **[Read-Only Inspection, Tree Browsing, and Workspace Disk Accounting](inspection-and-accounting.md)** —
   Non-creating `StoreOpenState` / `open_store_readonly`, `Observation<T>`,
   `WarningCollector`, upward workspace discovery (stopping at `.git`), versioned
   `--json` (`schema_version = 1`), four-value CLI exit codes, `RetentionAnalysis`
-  set-theoretic accounting, incidence matrix, and `loom gc` "what-if" previews
-  (distilled from [RFC 0005](../rfcs/0005-read-only-inspection-and-reports.md)
-  and [RFC 0006](../rfcs/0006-workspace-disk-accounting-and-cleanup-previews.md)).
+  set-theoretic accounting, incidence matrix, `loom gc` "what-if" previews,
+  zero-blob `loom inspect` / `loom ls` / `loom diff` (including live-directory
+  verification), and offline `loom config check|schema` (distilled from
+  [RFC 0005](../rfcs/0005-read-only-inspection-and-reports.md),
+  [RFC 0006](../rfcs/0006-workspace-disk-accounting-and-cleanup-previews.md),
+  and [RFC 0007](../rfcs/0007-browsing-and-comparing-artifact-trees.md)).
 
 ## Product Constitution
 

@@ -1,13 +1,16 @@
-# Read-Only Inspection, Structured Reports, and Workspace Disk Accounting
+# Read-Only Inspection, Tree Browsing, and Workspace Disk Accounting
 
 *Authoritative present-tense reference for `open_store_readonly`,
 `Observation<T>`, `WarningCollector`, versioned `--json` (`schema_version = 1`),
-CLI exit codes, workspace discovery, `RetentionAnalysis`, and multi-root
-"what-if" cleanup previews (originating in
-[RFC 0005](../rfcs/0005-read-only-inspection-and-reports.md) and
-[RFC 0006](../rfcs/0006-workspace-disk-accounting-and-cleanup-previews.md),
-implemented in `src/catalog.rs`, `src/diag.rs`, `src/error.rs`,
-`src/inspect.rs`, `src/accounting.rs`, `src/tui.rs`, and `src/main.rs`).*
+CLI exit codes, workspace discovery, `RetentionAnalysis`, multi-root "what-if"
+cleanup previews, read-only tree browsing & comparison (`inspect`, `ls`,
+`diff`), and offline manifest validation & JSON Schema (`config check|schema`)
+(originating in [RFC 0005](../rfcs/0005-read-only-inspection-and-reports.md),
+[RFC 0006](../rfcs/0006-workspace-disk-accounting-and-cleanup-previews.md), and
+[RFC 0007](../rfcs/0007-browsing-and-comparing-artifact-trees.md), implemented
+in `src/catalog.rs`, `src/diag.rs`, `src/error.rs`, `src/inspect.rs`,
+`src/accounting.rs`, `src/tree_inspect.rs`, `src/config_cmd.rs`, `src/tui.rs`,
+and `src/main.rs`).*
 
 ## Non-Creating Store Classification (`StoreOpenState`)
 
@@ -61,7 +64,8 @@ All pure inspection and dry-run paths open the store through
   `--manifest <path>` is omitted, Loom walks upward from CWD to the nearest
   enclosing `loom.toml` or `loom.lock`, stopping after inspecting any directory
   containing `.git` (directory or regular file for Git worktrees). This rule
-  applies consistently across `status`, `lock`, `fetch`, `checkout`, and `pin`.
+  applies consistently across `status`, `inspect`, `ls`, `diff`, `config check`,
+  `lock`, `fetch`, `checkout`, and `pin`.
 - **Three status scopes with strict human/`--json` parity:**
   1. `workspace` — active enclosing `loom.toml` / `loom.lock` (default inside a
      project). Never reads unrelated `loom.lock` files on disk and never names
@@ -77,20 +81,22 @@ All pure inspection and dry-run paths open the store through
 ## Versioned `--json` Envelope and CLI Exit Codes
 
 Global `--json` (`schema_version = 1`) is supported on `status` (`cache`
-normalizes to `"status"`), `verify`, `gc`, `recover`, and `unpin` — both with
-and without `--dry-run` (same report structs with `dry_run: bool`). Other
-mutators reject `--json` with `loom::cli::json_unsupported` (exit `2`).
+normalizes to `"status"`), `inspect`, `ls`, `diff`, `config check`,
+`config schema`, `verify`, `gc`, `recover`, and `unpin` — both with and without
+`--dry-run` (same report structs with `dry_run: bool`). Other mutators reject
+`--json` with `loom::cli::json_unsupported` (exit `2`).
 
 Every `--json` invocation emits one UTF-8 JSON object on `stdout`:
-`{ schema_version, ok, command, data, warnings, error }`. When a preview finds
-a blocking condition (State 4 ambiguous recovery journal in `recover --dry-run`
-or unreadable sync journal in `gc --dry-run`), `ok` is `false` while `data`
-still carries the structured preview alongside `error`.
+`{ schema_version, ok, command, data, warnings, error }`. When a preview or
+validation finds a blocking condition (State 4 ambiguous recovery journal in
+`recover --dry-run`, unreadable sync journal in `gc --dry-run`, or manifest /
+`--frozen` errors in `config check`), `ok` is `false` while `data` still
+carries the structured report alongside `error`.
 
 | Exit Code | Meaning | `ErrorCategory` |
 | --- | --- | --- |
-| **`0`** | Success | *(none)* |
-| **`1`** | General, I/O, or incomplete store (`NotFound`, `StoreIncomplete`, `Catalog`, `Io`, `Network`, `RecipeInvalid`, …) | `general`, `io` |
+| **`0`** | Success (including `loom diff` whether trees match or differ, `loom inspect lock:<name>` on an uncached root, and non-frozen `loom config check` on valid files with drift) | *(none)* |
+| **`1`** | General, I/O, or incomplete store (`NotFound`, `NotCached`, `StoreIncomplete`, `Catalog`, `Io`, `Network`, `RecipeInvalid`, `DiffQuiescenceViolation`, …) | `general`, `io` |
 | **`2`** | Policy, integrity, or compatibility refusal (`LockfileDrift`, `OfflineMiss`, `AmbiguousRef`, `DigestMismatch`, `BlobNotFound`, `CatalogIntegrity`, `StoreSchemaTooNew`, `StoreReadOnlyWal`, `SyncPrecondition`, `JsonUnsupported`, …) | `policy_refusal`, `integrity`, `compatibility` |
 | **`3`** | Ambiguous sync recovery (State 4) | `ambiguous_recovery` |
 
@@ -146,3 +152,69 @@ attribution:
    `lockfile_roots.volume_root` + strict-ancestor `detect_volume_root` so
    unmounted external drives retain conservatively as `Unreadable` instead of
    `Stale`.
+
+## Read-Only Tree Browsing, Comparison, and Offline Config Validation
+
+`src/tree_inspect.rs` and `src/config_cmd.rs` provide four strictly read-only,
+zero-blob commands built on `open_store_readonly` and `discover_workspace`:
+
+1. **Shared read-only reference resolution (`resolve_ref_readonly`,
+    `resolve_subpath_readonly`):**
+    - Resolves `pin:<name>`, `lock:<name>`, `snap_<ULID>`, `blake3:<hex>` /
+      `b3:<hex>`, and unprefixed names without mutating `lockfile_roots` or
+      `usage`, without fetching, and without enumerating external workspaces.
+    - Bare names matching both a Tier 1 pin and a workspace lockfile entry with
+      different `TreeDigest`s fail closed with `LoomError::AmbiguousRef`
+      (`exit 2`). A broken `loom.toml` degrades gracefully to `LockfileOnly`
+      when `loom.lock` is readable, and never blocks resolving unrelated Tier 1
+      pins.
+2. **Artifact inspection (`loom inspect <ref>[:<subpath>] [--manifest <path>] [--json]`):**
+    - Reports identity, `cached: Observation<bool>`, active Tier 1 pins (with
+      reasons and ages), advisory `UsageFreshness`, workspace/lockfile
+      provenance, `PortabilityFacts` (cross-checked against `loom.lock` via
+      `loom::warning::portability_facts_mismatch`), and catalog-indexed tree
+      counts / `logical_bytes` / `distinct_chunk_bytes` / `chunk_profiles`.
+    - Uncached root `lock:<name>` succeeds (`exit 0`) with partial lockfile
+      metadata even when the store is `absent`; uncached subpaths and `ls`/`diff`
+      fail with `LoomError::NotCached` (`loom::store::not_cached`, `exit 1`).
+3. **Tree listing (`loom ls <ref>[:<subpath>] [-R|--recursive] [--max-depth <N>] [-l|--long] [--manifest <path>] [--json]`):**
+    - Walks only the requested directory/subtree in canonical raw UTF-8 byte
+      order (pre-order DFS under recursion, rejecting `--max-depth 0`), renders
+      executable status honestly as `x` or `-`, and never reads `chunks/`.
+4. **Merkle-folded & live-directory diff (`loom diff <left> <right> [--chunks] [--stat] [--manifest <path>] [--json]`):**
+    - **Purely syntactic operand grammar (`DiffTarget::parse`, zero `Path::exists()`):**
+      accepts explicit `path:<dir>` (verbatim remainder, no `:` splitting) plus
+      unambiguous syntactic local paths (`.` / `..` / `./` / `../` / `/` / `\` /
+      Windows `[A-Za-z]:\` or `[A-Za-z]:/` / any `/` or `\` before `:`),
+      supporting stored-vs-stored, stored-vs-live, live-vs-stored, and
+      live-vs-live (which never opens `~/.loom/store`).
+    - **Stored-vs-stored:** folds identical directory `TreeDigest`s in $O(1)$
+      (`folded_subtrees`), emits explicit `added`/`removed` changes for empty
+      directories as well as files/symlinks, and computes exact FastCDC
+      `ChunkDiffSummary` + per-file `--chunks` reuse (`reused_same_file`,
+      `reused_other_file`, `new`) strictly from `catalog.sqlite` (zero `chunks/`
+      reads; emits `loom::warning::mixed_chunk_profiles` when profile IDs
+      differ).
+    - **Live local directories (`build_live_tree_readonly_from`):** strips
+      trailing root separators so root symlinks are rejected with `exit 2`,
+      streams regular files through BLAKE3 in parallel via `rayon` with
+      `O_NOFOLLOW` (Unix) / `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) and
+      handle-bound `executable` + pre/post `FileIdentity` quiescence checks
+      (`LoomError::DiffQuiescenceViolation`, `exit 1`), normalizes Windows
+      relative `\` symlinks before canonical validation, reports non-canonical
+      entries (special files, non-UTF-8/invalid names, escaping/cyclic symlinks,
+      excessive depth) as structured `non_canonical` diff items with
+      `tree_digest = Observation::not_tested(...)`, distinguishes strict
+      `identical` from Windows-safe `content_identical` +
+      `executable_unobservable`, and runs pure in-memory FastCDC
+      (`chunk_file_readonly`) only when `--chunks` is passed.
+    - Always exits `0` on completed comparisons (`data.identical` /
+      `data.content_identical` carry match status).
+5. **Offline config validation & schema (`loom config check [--manifest <path>] [--frozen] [--json]`, `loom config schema [--target manifest|lock] [--json]`):**
+    - Never opens `~/.loom/store` or touches the network. `config check`
+      collects all manifest and lockfile diagnostics in a single pass, checks
+      local `source.path` presence (emitting `loom::warning::missing_local_source`),
+      and enforces `--frozen` (`exit 2`, `LoomError::LockfileDrift`).
+    - `config schema` emits a self-contained JSON Schema Draft 2020-12 document
+      directly to `stdout` (for Taplo / VS Code) or inside `JsonEnvelope` under
+      `--json`.

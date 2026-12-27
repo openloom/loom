@@ -4,11 +4,7 @@
 
 | Idea | Proposal | Accepted | Available | Recommended | Withdrawn |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 0 | 1 | 6 | 0 | 0 |
-
-## Accepted (Stage 2)
-
-- [0007: Browsing and Comparing Artifact Trees](0007-browsing-and-comparing-artifact-trees.md)
+| 4 | 0 | 0 | 7 | 0 | 0 |
 
 ## Available (Stage 3)
 
@@ -18,6 +14,7 @@
 - [0004: Declarative Recipes, Archive Adapters, and Retention GC](0004-declarative-recipes-and-retention.md)
 - [0005: Read-Only Artifact and Store Inspection](0005-read-only-inspection-and-reports.md)
 - [0006: Workspace Disk Accounting and Interactive Cleanup Previews](0006-workspace-disk-accounting-and-cleanup-previews.md)
+- [0007: Browsing and Comparing Artifact Trees](0007-browsing-and-comparing-artifact-trees.md)
 
 ## Ideas (Stage 0)
 

@@ -1,5 +1,5 @@
 ---
-stage: accepted
+stage: available
 axioms:
   - logical-identity-over-physical-layout
   - inspection-preserves-state
