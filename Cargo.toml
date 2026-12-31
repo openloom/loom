@@ -3,6 +3,7 @@ name = "loom"
 version = "0.1.0"
 edition = "2024"
 description = "Portable, daemonless, content-addressable artifact store"
+license = "Apache-2.0"
 rust-version = "1.89"
 
 [dependencies]
